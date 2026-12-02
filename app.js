@@ -1,7 +1,7 @@
 'use strict';
 {
 /* ───────── config ───────── */
-const VER = '3';
+const VER = '4';
 const SITE = 'https://site.api.espn.com/apis/site/v2/sports/football/';
 const STAND = 'https://site.api.espn.com/apis/v2/sports/football/';
 const WEB = 'https://site.web.api.espn.com/apis/common/v3/sports/football/';
@@ -21,7 +21,7 @@ const store = {
   get(k, d) { try { const v = localStorage.getItem('gr-' + k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } },
   set(k, v) { try { localStorage.setItem('gr-' + k, JSON.stringify(v)); } catch (e) {} }
 };
-const S = { lg: store.get('lg', 'nfl'), fav: store.get('fav', []), sel: {}, sb: {}, cache: {}, tab: {}, seg: {}, timer: null, gen: 0 };
+const S = { lg: store.get('lg', 'nfl'), fav: store.get('fav', []), sel: {}, sb: {}, cache: {}, tab: {}, seg: {}, timer: null, gen: 0, flash: {}, curWk: {}, curYear: { nfl: store.get('cy-nfl', 0), cfb: store.get('cy-cfb', 0) }, yr: {}, recent: store.get('recent', []) };
 if (!LP[S.lg]) S.lg = 'nfl';
 
 async function get(u, ttl = 0) {
@@ -100,6 +100,8 @@ function parse() {
   if (p[0] === 'm' && p[2]) return { v: 'match', lg: p[1], id: p[2], tab: p[3] };
   if (p[0] === 't' && p[2]) return { v: 'team', lg: p[1], id: p[2], tab: p[3] };
   if (p[0] === 'p' && p[2]) return { v: 'player', lg: p[1], id: p[2], from: p[3] };
+  if (p[0] === 'totw' && p[2]) return { v: 'totw', lg: p[1], id: p[2] };
+  if (p[0] === 'search') return { v: 'search' };
   if (['standings', 'leaders', 'following'].includes(p[0])) return { v: p[0] };
   return { v: 'matches' };
 }
@@ -108,8 +110,8 @@ let lastKey = '';
 async function route(keepScroll) {
   const r = parse(); S.r = r; S.gen++;
   if (r.lg && LP[r.lg] && r.lg !== S.lg) { S.lg = r.lg; syncLg(); }
-  document.body.classList.toggle('subpage', ['match', 'team', 'player'].includes(r.v));
-  document.querySelectorAll('.bnav a').forEach(a => a.classList.toggle('on', a.dataset.nav === (r.v === 'match' || r.v === 'team' || r.v === 'player' ? '' : r.v)));
+  document.body.classList.toggle('subpage', ['match', 'team', 'player', 'totw', 'search'].includes(r.v));
+  document.querySelectorAll('.bnav a').forEach(a => a.classList.toggle('on', a.dataset.nav === (['match', 'team', 'player', 'totw', 'search'].includes(r.v) ? '' : r.v)));
   const key = r.v + (r.id || '');
   S.pos = S.pos || {};
   let restore = null;
@@ -124,10 +126,12 @@ async function route(keepScroll) {
     else if (r.v === 'standings') await vStandings();
     else if (r.v === 'leaders') await vLeaders();
     else if (r.v === 'following') await vFollowing();
+    else if (r.v === 'totw') await vTotw(r);
+    else if (r.v === 'search') await vSearch();
     if (restore) requestAnimationFrame(() => window.scrollTo(0, restore));
   } catch (e) {
     console.error(e);
-    view.innerHTML = (['match', 'team', 'player'].includes(r.v) ? pageHead('') : '') + `<div class="err">Couldn't load this. Check your connection — it will retry automatically.</div>`;
+    view.innerHTML = (['match', 'team', 'player', 'totw', 'search'].includes(r.v) ? pageHead('') : '') + `<div class="err">Couldn't load this. Check your connection — it will retry automatically.</div>`;
     S.timer = setTimeout(() => route(true), 10000);
   }
 }
@@ -140,52 +144,69 @@ const pageHead = (title, right = '') => `<div class="ph"><button class="ib" data
 function parseEv(e) {
   const c = e.competitions[0];
   const side = h => { const x = c.competitors.find(t => t.homeAway === h); return { t: x.team, id: x.team.id, score: x.score, win: x.winner, rank: x.curatedRank?.current, rec: x.records?.[0]?.summary }; };
-  return { id: e.id, date: new Date(e.date), st: e.status, home: side('home'), away: side('away'), sit: c.situation, note: c.notes?.[0]?.headline, tv: c.broadcasts?.[0]?.names?.[0] || c.broadcast };
+  return { odds: c.odds?.[0]?.details, ou: c.odds?.[0]?.overUnder, id: e.id, date: new Date(e.date), st: e.status, home: side('home'), away: side('away'), sit: c.situation, note: c.notes?.[0]?.headline, tv: c.broadcasts?.[0]?.names?.[0] || c.broadcast, prob: c.situation?.lastPlay?.probability };
 }
+const qLabel = q => q > 4 ? 'OT' : ['', '1st', '2nd', '3rd', '4th'][q] || '';
 function stCell(g) {
   const t = g.st.type;
   if (t.state === 'in') {
     const half = /half/i.test(t.shortDetail);
     return `<div class="st live"><b><span class="dot"></span>${esc(half ? 'HT' : (g.st.displayClock || ''))}</b>${half ? 'Halftime' : esc(qLabel(g.st.period))}</div>`;
   }
-  if (t.state === 'post') return `<div class="st"><b>${/OT/.test(t.shortDetail) ? 'FT/OT' : 'Final'}</b></div>`;
+  if (t.state === 'post') return `<div class="st"><b>${/OT/.test(t.shortDetail) ? 'Final/OT' : 'Final'}</b></div>`;
   if (/postponed|canceled|delayed/i.test(t.name)) return `<div class="st"><b>${esc(t.shortDetail)}</b></div>`;
   return `<div class="st"><b>${esc(fmtTime(g.date))}</b>${esc(g.tv || '')}</div>`;
 }
-const qLabel = q => q > 4 ? 'OT' : ['', '1st', '2nd', '3rd', '4th'][q] || '';
 function row(g) {
   const s = g.st.type.state, pre = s === 'pre', post = s === 'post';
   const pos = g.sit?.possession;
+  const prev = S.flash['r' + g.id], now = g.away.score + '-' + g.home.score; S.flash['r' + g.id] = now;
+  const fl = s === 'in' && prev && prev !== now;
   const tm = x => `<div class="tm ${post && !x.win ? 'l' : ''}">${x.rank && x.rank < 26 ? `<span class="rk">${x.rank}</span>` : ''}${logo(x.t)}<span class="n">${esc(short(x.t))}</span>${s === 'in' && pos === x.id ? '<i class="ball" title="Possession"></i>' : ''}${s === 'in' && pos === x.id && g.sit?.isRedZone ? '<span class="rz">RZ</span>' : ''}</div>`;
   const sc = x => `<span class="${post && !x.win ? 'l' : ''}">${pre ? '' : esc(x.score)}</span>`;
   const sit = s === 'in' && g.sit?.downDistanceText ? `<div class="sit">${esc(g.sit.downDistanceText)}</div>` : '';
-  return `<a class="m" href="#m/${S.lg}/${esc(g.id)}">${stCell(g)}<div class="tms">${tm(g.away)}${tm(g.home)}</div><div class="sc">${sc(g.away)}${sc(g.home)}</div>${sit}</a>`;
+  return `<a class="m${fl ? ' flash' : ''}" href="#m/${S.lg}/${esc(g.id)}">${stCell(g)}<div class="tms">${tm(g.away)}${tm(g.home)}</div><div class="sc">${sc(g.away)}${sc(g.home)}</div>${sit}</a>`;
 }
 async function loadSB(lg, sel) {
   let q = '?limit=400' + (lg === 'cfb' ? '&groups=80' : '');
   if (sel) q += `&seasontype=${sel.type}&week=${sel.week}&dates=${sel.year}`;
-  const d = await get(SITE + LP[lg] + '/scoreboard' + q);
+  const d = await get(SITE + LP[lg] + '/scoreboard' + q, sel && sel.year < (S.curYear[lg] || 9999) ? 864e5 : 0);
   S.sb[lg] = d;
-  if (!sel) S.sel[lg] = { type: d.season?.type, week: d.week?.number, year: d.season?.year, cur: true };
+  if (!sel) { S.sel[lg] = { type: d.season?.type, week: d.week?.number, year: d.season?.year, cur: true }; S.curYear[lg] = d.season?.year; S.curWk[lg] = { type: d.season?.type, week: d.week?.number }; store.set('cy-' + lg, d.season?.year); }
   return d;
+}
+const firstYear = lg => 2004;
+function seasonPicker(lg, year, attr) {
+  const cy = S.curYear[lg] || new Date().getFullYear();
+  const yrs = []; for (let y = cy; y >= firstYear(lg); y--) yrs.push(y);
+  return `<label class="season"><span class="sr">Season</span><select ${attr}>${yrs.map(y => `<option value="${y}" ${+y === +year ? 'selected' : ''}>${lg === 'nfl' ? y : y}${lg === 'nfl' ? '' : ''} season</option>`).join('')}</select></label>`;
 }
 async function vMatches() {
   const gen = S.gen, lg = S.lg;
   if (!S.sb[lg]) view.innerHTML = skeleton();
   const sel = S.sel[lg];
   const d = await loadSB(lg, sel && !sel.cur ? sel : null);
+  if (gen !== S.gen) return;
   const evs = (d.events || []).map(parseEv).sort((a, b) => a.date - b.date);
   const live = evs.filter(g => g.st.type.state === 'in');
-  let h = strip(d);
+  const year = d.season?.year;
+  let h = `<div class="mtop">${seasonPicker(lg, year, 'data-season="matches"')}${lg === 'nfl' && evs.length && evs.every(g => g.st.type.state === 'post') ? `<a class="totwbtn" href="#totw/nfl/${year}-${d.season?.type}-${d.week?.number}">★ Team of the week</a>` : ''}</div>`;
+  h += strip(d);
   const favIds = new Set(S.fav.filter(f => f.lg === lg).map(f => f.id));
   const mine = evs.filter(g => favIds.has(g.home.id) || favIds.has(g.away.id));
-  if (mine.length) h += `<div class="card"><div class="day">${ICON.star.replace('<svg', '<svg style="width:15px;height:15px;fill:var(--gold);stroke:var(--gold)"')} Following</div>${mine.map(row).join('')}</div>`;
+  const feat = live.find(g => favIds.has(g.home.id) || favIds.has(g.away.id)) || live[0] || (S.sel[lg]?.cur ? evs.find(g => g.st.type.state === 'pre' && (favIds.has(g.home.id) || favIds.has(g.away.id))) : null);
+  if (feat) h += featured(feat);
+  const mineRest = mine.filter(g => !feat || g.id !== feat.id);
+  if (mineRest.length) h += `<div class="card"><div class="day">${ICON.star.replace('<svg', '<svg style="width:15px;height:15px;fill:var(--gold);stroke:var(--gold)"')} Following</div>${mineRest.map(row).join('')}</div>`;
   if (live.length) h += `<div class="card"><div class="day" style="color:var(--live)"><span class="dot"></span>Live now <small>${live.length} game${live.length > 1 ? 's' : ''}</small></div>${live.map(row).join('')}</div>`;
   const days = new Map();
   evs.forEach(g => { const k = g.date.toDateString(); if (!days.has(k)) days.set(k, []); days.get(k).push(g); });
+  const cy = S.curYear[lg] === year;
   for (const [k, list] of days) {
     const dt = new Date(k);
-    h += `<div class="card"><div class="day">${esc(dayLabel(dt))} <small>${esc(dt.toLocaleDateString([], { month: 'long', day: 'numeric' }))}</small></div>${list.map(row).join('')}</div>`;
+    const rest = list.filter(g => g.st.type.state !== 'in');
+    if (!rest.length) continue;
+    h += `<div class="card"><div class="day">${esc(cy ? dayLabel(dt) : dt.toLocaleDateString([], { weekday: 'long' }))} <small>${esc(dt.toLocaleDateString([], { month: 'long', day: 'numeric', year: cy ? undefined : 'numeric' }))}</small></div>${rest.map(row).join('')}</div>`;
   }
   if (!evs.length) h += `<div class="card empty">No games this week.</div>`;
   if (!render(gen, h)) return;
@@ -193,84 +214,144 @@ async function vMatches() {
   if (on) { const st = on.parentNode; st.scrollLeft = on.offsetLeft - st.clientWidth / 2 + on.offsetWidth / 2; }
   schedule(live.length ? 15000 : 60000);
 }
+function featured(g) {
+  const s = g.st.type.state, live = s === 'in';
+  const ac = tvis(g.away.t), hc = tvis(g.home.t);
+  const p = g.prob; const hp = p?.homeWinPercentage;
+  return `<a class="feat" href="#m/${S.lg}/${esc(g.id)}" style="--ga:${ac};--gh:${hc}">
+    <div class="fmeta">${live ? '<span class="livepill"><span class="dot"></span>LIVE</span>' : esc(fmtDate(g.date) + ' · ' + fmtTime(g.date))}${g.tv ? ' · ' + esc(g.tv) : ''}</div>
+    <div class="fsb"><span class="ft">${logo(g.away.t)}<b>${esc(short(g.away.t))}</b></span><span class="fsc">${s === 'pre' ? '<small>vs</small>' : `${esc(g.away.score)}<i>-</i>${esc(g.home.score)}`}</span><span class="ft">${logo(g.home.t)}<b>${esc(short(g.home.t))}</b></span></div>
+    <div class="fsit">${live ? esc(/half/i.test(g.st.type.shortDetail) ? 'Halftime' : `${qLabel(g.st.period)} · ${g.st.displayClock}`) + (g.sit?.downDistanceText ? ' · ' + esc(g.sit.downDistanceText) : '') : esc([g.note, g.odds ? 'Line ' + g.odds : '', g.ou ? 'O/U ' + g.ou : ''].filter(Boolean).join(' · '))}</div>
+    ${hp != null ? `<div class="wpbar" style="margin:8px 0 0"><i style="flex:${1 - hp};background:${ac}"></i><i style="flex:${hp};background:${hc}"></i></div>` : ''}</a>`;
+}
 function strip(d) {
   const cal = d.leagues?.[0]?.calendar || [];
-  const sel = S.sel[S.lg] || {};
   const curType = String(d.season?.type), curWeek = String(d.week?.number);
   const items = [];
-  cal.forEach(c => { if (c.value === '1' || c.value === '4') return; (c.entries || []).forEach(e => items.push({ type: c.value, week: e.value, label: c.value === '3' ? (e.alternateLabel || e.label).replace('Wild Card', 'Wild Card') : e.label.replace('Week ', 'Wk '), detail: e.detail || '' })); });
+  cal.forEach(c => { if (c.value === '1' || c.value === '4') return; (c.entries || []).forEach(e => items.push({ type: c.value, week: e.value, label: c.value === '3' ? (e.alternateLabel || e.label).replace('Conference Championship', 'Conf. Champ.').replace('Divisional Round', 'Divisional') : e.label.replace('Week ', 'Wk '), detail: e.detail || '' })); });
   return `<div class="strip" role="group" aria-label="Week">${items.map(i => `<button data-week="${i.type}-${i.week}" aria-pressed="${i.type === curType && i.week === curWeek}">${esc(i.label)}<span class="d">${esc(i.detail)}</span></button>`).join('')}</div>`;
 }
 function skeleton() { return `<div class="strip"><button class="sk" style="width:80px;height:46px"></button><button class="sk" style="width:80px"></button><button class="sk" style="width:80px"></button></div>` + [1, 2, 3].map(() => `<div class="card" style="height:150px"><div class="sk" style="height:100%;border-radius:0"></div></div>`).join(''); }
 
-/* ───────── MATCH ───────── */
-const M = { rosters: {}, depth: {} };
-async function teamAux(lg, tid, year) {
+/* ───────── TEAM OF THE WEEK ───────── */
+async function vTotw(r) {
+  const gen = S.gen, lg = r.lg; const [year, type, week] = r.id.split('-');
+  view.innerHTML = pageHead('Team of the week') + `<div class="card pad" id="totwprog" style="padding:20px"><b>Rating every player from this week…</b><div class="prog"><i style="width:4%"></i></div></div>`;
+  const d = await get(SITE + LP[lg] + `/scoreboard?limit=400&seasontype=${type}&week=${week}&dates=${year}`, 864e5);
+  const ids = (d.events || []).filter(e => e.status.type.state === 'post').map(e => e.id);
+  let done = 0;
+  for (let i = 0; i < ids.length; i += 3) {
+    await Promise.all(ids.slice(i, i + 3).map(id => soft(loadGame(lg, id)).then(() => { done++; })));
+    if (gen !== S.gen) return;
+    const pb = document.querySelector('#totwprog .prog i'); if (pb) pb.style.width = Math.round(done / ids.length * 100) + '%';
+  }
+  const all = [];
+  ids.forEach(id => { const G = S.games[id]; if (!G) return; G.T.forEach(t => { const L = G.lineup[t.id]; [...L.off, ...L.def].forEach(s => { const p = G.P[s.id]; if (p?.r != null) all.push({ p, g: s.g, t, G }); }); L.st.forEach(s => { const p = G.P[s.id]; if (p?.r != null && (s.k === 'pk' || s.k === 'p')) all.push({ p, g: s.k, t, G }); }); }); });
+  const pick = (g, k) => all.filter(x => x.g === g).sort((a, b) => b.p.r - a.p.r).slice(0, k);
+  const XI = { qb: pick('qb', 1), rb: pick('rb', 1), wr: pick('wr', 3), te: pick('te', 1), ol: pick('ol', 5), dl: pick('dl', 4), lb: pick('lb', 3), cb: pick('cb', 2), s: pick('s', 2), pk: pick('pk', 1), p: pick('p', 1) };
+  const L = { off: [], def: [] };
+  ['qb', 'rb', 'wr', 'te', 'ol'].forEach(g => XI[g].forEach((x, i) => L.off.push({ id: x.p.id, g, key: g === 'ol' ? OFF_ORDER[i] : g, x: null, ref: x })));
+  ['dl', 'lb', 'cb', 's'].forEach(g => XI[g].forEach(x => L.def.push({ id: x.p.id, g, key: g, ref: x })));
+  layoutLineup(L);
+  const tchip = (s, x, y) => { const { p, t, G } = s.ref; return `<a class="ch${x > 84 ? ' rgt' : ''}" href="#p/${lg}/${esc(p.id)}/${esc(G.d.header.id)}" style="left:${x}%;top:${y}%"><span class="jw">${jn(p.jersey, t.color)}${badge(p.r)}</span><span class="ln">${esc(p.last)}</span><span class="tl2">${esc(t.abbr)}</span></a>`; };
+  const best = all.slice().sort((a, b) => b.p.r - a.p.r)[0];
+  let h = pageHead(`Team of the week · Wk ${week}`);
+  if (best) h += `<a class="potm" href="#p/${lg}/${esc(best.p.id)}/${esc(best.G.d.header.id)}" style="background:linear-gradient(135deg,${best.t.color},color-mix(in srgb,${best.t.color} 70%,#000))">${jn(best.p.jersey, 'transparent')}<span style="flex:1;position:relative;z-index:1"><span class="k">Player of the week</span><span class="nm">${esc(best.p.name)}</span><small>${esc(best.t.abbr)} · ${esc(best.p.pos)} · ${esc(best.p.line)}</small></span>${badge(best.p.r)}</a>`;
+  h += `<div class="fieldwrap"><div class="fbar"><span>Defense</span><small>${esc(year)} · week ${esc(week)}</small></div><div class="field totw"><span class="los"></span>${L.def.map(s => tchip(s, 100 - s.x, s.y)).join('')}${L.off.map(s => tchip(s, s.x, s.y)).join('')}</div><div class="fbar"><span>Offense</span><small>${ids.length} games rated</small></div></div>`;
+  h += `<div class="card"><div class="hd">Specialists</div>${[...XI.pk, ...XI.p].map(x => prow(x.G, x.p, true)).join('')}</div>`;
+  h += `<div class="card"><div class="hd">Top 15 of the week</div>${all.sort((a, b) => b.p.r - a.p.r).slice(0, 15).map(x => prow(x.G, x.p, true)).join('')}</div>`;
+  h += `<p class="note">Best-rated starter at each spot across every game of the week: QB, RB, 3 WR, TE, 5 O-linemen, 4 D-linemen, 3 linebackers, 2 corners, 2 safeties, kicker and punter.</p>`;
+  render(gen, h);
+}
+/* ───────── MATCH: data model ───────── */
+// ESPN position ids used by official game-day rosters
+const POSID = { 1: 'WR', 2: 'LT', 3: 'LG', 4: 'C', 5: 'RG', 6: 'RT', 7: 'TE', 8: 'QB', 9: 'RB', 10: 'FB', 11: 'LDE', 12: 'NT', 13: 'RDE', 14: 'LOLB', 15: 'LILB', 16: 'RILB', 17: 'ROLB', 18: 'LCB', 19: 'RCB', 20: 'SS', 21: 'FS', 22: 'PK', 23: 'P', 24: 'LDT', 25: 'RDT', 26: 'WLB', 27: 'MLB', 28: 'SLB', 29: 'CB', 30: 'LB', 31: 'DE', 32: 'DT', 33: 'UT', 34: 'NB', 35: 'DB', 36: 'S', 37: 'DL', 39: 'LS', 45: 'OL', 46: 'OT', 47: 'OG', 73: 'G', 74: 'T', 75: 'NG', 76: 'PR', 77: 'KR', 78: 'LS', 79: 'H', 80: 'PK', 90: 'ILB', 91: 'C', 94: 'P', 96: 'LS', 100: 'WR', 101: 'RB', 102: 'RB', 103: 'RB', 104: 'RB', 105: 'LB', 106: 'LB', 107: 'OLB', 108: 'S', 109: 'S', 110: 'DL' };
+const GRP = { QB: 'qb', RB: 'rb', HB: 'rb', TB: 'rb', FB: 'fb', WR: 'wr', FL: 'wr', SE: 'wr', TE: 'te', LT: 'ol', LG: 'ol', C: 'ol', RG: 'ol', RT: 'ol', OL: 'ol', OT: 'ol', OG: 'ol', G: 'ol', T: 'ol',
+  DE: 'dl', LDE: 'dl', RDE: 'dl', DT: 'dl', LDT: 'dl', RDT: 'dl', NT: 'dl', NG: 'dl', DL: 'dl', UT: 'dl', EDGE: 'dl', LB: 'lb', OLB: 'lb', ILB: 'lb', MLB: 'lb', WLB: 'lb', SLB: 'lb', LOLB: 'lb', ROLB: 'lb', LILB: 'lb', RILB: 'lb',
+  CB: 'cb', LCB: 'cb', RCB: 'cb', NB: 'cb', S: 's', SS: 's', FS: 's', SAF: 's', DB: 'db', PK: 'st', K: 'st', P: 'st', LS: 'st', H: 'st', KR: 'st', PR: 'st' };
+const OFFG = ['qb', 'rb', 'fb', 'wr', 'te', 'ol'], DEFG = ['dl', 'lb', 'cb', 's', 'db'];
+const grp = a => GRP[String(a || '').toUpperCase()] || null;
+const OUT = ['Out', 'Injured Reserve', 'Suspended', 'Physically Unable to Perform', 'Non-Football Injury'];
+const OLK = ['lt', 'lg', 'c', 'rg', 'rt'];
+
+async function teamAux(lg, eid, tid, year, state) {
   const ro = soft(get(SITE + LP[lg] + '/teams/' + tid + '/roster', 6e5));
-  const dc = lg === 'nfl' && year ? soft(get(CORE + 'nfl/seasons/' + year + '/teams/' + tid + '/depthcharts', 6e5)) : null;
-  return { ro: await ro, dc: dc && await dc };
+  const cur = !S.curYear[lg] || +year >= S.curYear[lg];
+  const dc = lg === 'nfl' && year && cur ? soft(get(CORE + 'nfl/seasons/' + year + '/teams/' + tid + '/depthcharts', 6e5)) : null;
+  const gr = state !== 'pre' ? soft(get(CORE + LP[lg] + '/events/' + eid + '/competitions/' + eid + '/competitors/' + tid + '/roster', state === 'post' ? 864e5 : 6e4)) : null;
+  return { ro: await ro, dc: dc && await dc, gr: gr && await gr };
 }
 function rosterInfo(r) {
-  const m = {}; const idx = [];
+  const m = {};
   (r?.athletes || []).forEach(g => (g.items || [g]).forEach(a => {
     if (!a.id) return;
-    m[a.id] = { id: a.id, name: a.displayName, first: a.firstName || '', last: a.lastName || a.displayName, short: a.shortName || a.displayName, jersey: a.jersey, pos: a.position?.abbreviation || '', age: a.age, ht: a.displayHeight, wt: a.displayWeight, exp: a.experience?.years, college: a.college?.shortName || a.college?.name, group: g.position || '', inj: a.injuries?.[0]?.status };
-    idx.push(m[a.id]);
+    m[a.id] = { id: a.id, name: a.displayName, first: a.firstName || '', last: lastName(a.lastName || a.displayName), short: a.shortName || a.displayName, jersey: a.jersey, pos: a.position?.abbreviation || '', age: a.age, ht: a.displayHeight, wt: a.displayWeight, exp: a.experience?.years, college: a.college?.shortName || a.college?.name, group: g.position || '', inj: a.injuries?.[0]?.status };
   }));
   const coach = r?.coach?.[0] ? `${r.coach[0].firstName} ${r.coach[0].lastName}` : '';
-  return { m, idx, coach };
+  return { m, coach };
 }
 S.games = {};
 async function loadGame(lg, id, fresh) {
   const c = S.games[id];
   if (c && !fresh && (c.state === 'post' || Date.now() - c._t < 15000)) return c;
-  const d = await get(SITE + LP[lg] + '/summary?event=' + id);
+  const d = await get(SITE + LP[lg] + '/summary?event=' + id, c && !fresh ? 15000 : 0);
   const comp = d.header.competitions[0], yr = d.header.season?.year;
-  const aux = await Promise.all(comp.competitors.map(c => teamAux(lg, c.team.id, yr)));
+  const aux = await Promise.all(comp.competitors.map(c => teamAux(lg, id, c.team.id, yr, comp.status.type.state)));
   const G = buildGame(d, lg, aux); G._t = Date.now();
   S.games[id] = G; return G;
-}
-async function vMatch(r) {
-  const gen = S.gen, lg = r.lg;
-  if (!view.querySelector('.hero') || S._mid !== r.id) view.innerHTML = pageHead(LNAME[lg]) + `<div class="hero sk" style="height:240px"></div>`;
-  S._mid = r.id;
-  const G = await loadGame(lg, r.id, true);
-  if (gen !== S.gen) return;
-  S.G = G; const d = G.d;
-  const tabs = G.state === 'pre' ? [['facts', 'Preview'], ['lineup', 'Lineup'], ['table', 'Table']] : [['facts', 'Facts'], ['lineup', 'Lineup'], ['ratings', 'Ratings'], ['stats', 'Stats'], ['table', 'Table']];
-  let tab = r.tab && tabs.some(t => t[0] === r.tab) ? r.tab : 'facts';
-  let body = '';
-  if (tab === 'facts') body = factsTab(G);
-  else if (tab === 'lineup') body = lineupTab(G);
-  else if (tab === 'ratings') body = ratingsTab(G);
-  else if (tab === 'stats') body = statsTab(G);
-  else if (tab === 'table') body = await tableTab(G);
-  if (gen !== S.gen) return;
-  const title = `${LNAME[lg]} · ${d.header.week ? (d.header.season?.type === 3 ? 'Playoffs' : 'Week ' + d.header.week) : ''}`;
-  render(gen, pageHead(title) + hero(G, tabs, tab) + body);
-  schedule(G.state === 'in' ? 15000 : G.state === 'pre' ? 120000 : 300000);
 }
 
 function buildGame(d, lg, aux) {
   const comp = d.header.competitions[0];
   const state = comp.status.type.state;
+  const names = {};
   const T = comp.competitors.map((c, i) => {
     const ri = rosterInfo(aux[i].ro);
-    return { id: c.team.id, side: c.homeAway, team: c.team, abbr: c.team.abbreviation, name: c.team.displayName, short: lg === 'nfl' ? (c.team.name || c.team.shortDisplayName || c.team.abbreviation) : (c.team.location || c.team.abbreviation), color: tcol(c.team), vis: tvis(c.team), score: c.score, win: c.winner, rec: c.record?.[0]?.summary || c.record?.[0]?.displayValue || '', lines: c.linescores || [], ro: ri.m, idx: ri.idx, coach: ri.coach, dc: aux[i].dc, poss: c.possession };
+    const t = { id: c.team.id, side: c.homeAway, team: c.team, abbr: c.team.abbreviation, name: c.team.displayName, short: lg === 'nfl' ? (c.team.name || c.team.shortDisplayName || c.team.abbreviation) : (c.team.location || c.team.abbreviation), color: tcol(c.team), vis: tvis(c.team), score: c.score, win: c.winner, rec: c.record?.[0]?.summary || c.record?.[0]?.displayValue || '', lines: c.linescores || [], ro: ri.m, coach: ri.coach, dc: aux[i].dc, gr: null, poss: c.possession, pool: [] };
+    // game-day roster (official)
+    const ent = aux[i].gr?.entries || [];
+    const gid = e => String(e.playerId || (e.athlete?.$ref || '').match(/athletes\/(\d+)/)?.[1] || '');
+    if (ent.length) {
+      t.gr = { starters: new Set(), dnp: new Set(), dressed: new Set(), pos: {} };
+      ent.forEach(e => { const id = gid(e); if (!id) return; const pid = (e.position?.$ref || '').match(/positions\/(\d+)/)?.[1]; t.gr.pos[id] = POSID[pid] || '';
+        if (e.didNotPlay) t.gr.dnp.add(id); else { t.gr.dressed.add(id); if (e.starter) t.gr.starters.add(id); }
+        const nm = names[id] || (names[id] = { id, tid: t.id });
+        nm.jersey = nm.jersey || e.jersey; nm.gname = e.displayName; nm.gpos = POSID[pid] || '';
+      });
+      if (!t.gr.starters.size) t.gr.official = false; else t.gr.official = true;
+    }
+    Object.values(ri.m).forEach(r => { const nm = names[r.id] || (names[r.id] = { id: r.id, tid: t.id }); Object.assign(nm, { name: r.name, first: r.first, last: r.last, short: r.short, pos: r.pos, jersey: nm.jersey || r.jersey, onRoster: true }); });
+    return t;
   });
   const A = T.find(t => t.side === 'away'), H = T.find(t => t.side === 'home');
   const byId = Object.fromEntries(T.map(t => [t.id, t]));
-  const G = { d, lg, comp, state, T, A, H, byId, P: {}, inj: {}, ment: new Set(), starters: {}, lineup: {} };
-  // injuries
+  const G = { d, lg, comp, state, T, A, H, byId, names, P: {}, inj: {}, ment: new Set(), lineup: {} };
   (d.injuries || []).forEach(t => (t.injuries || []).forEach(i => { if (i.athlete?.id) G.inj[i.athlete.id] = { status: i.status, type: i.details?.type || i.type?.description || '', detail: i.details?.detail || '', tid: t.team?.id }; }));
-  // box score players
+  // box score
   (d.boxscore?.players || []).forEach(t => (t.statistics || []).forEach(c => (c.athletes || []).forEach(a => {
     const id = a.athlete.id, tid = t.team.id;
-    const p = G.P[id] || (G.P[id] = mkP(G, id, tid, a.athlete));
+    const nm = names[id] || (names[id] = { id, tid });
+    nm.name = a.athlete.displayName || nm.name; nm.jersey = nm.jersey || a.athlete.jersey; nm.tid = tid;
+    if (!nm.first && a.athlete.firstName) nm.first = a.athlete.firstName;
+    if (!nm.last) nm.last = a.athlete.lastName || lastName(a.athlete.displayName || '');
+    const p = G.P[id] || (G.P[id] = mkP(G, id, tid));
     const o = {}; (c.keys || []).forEach((k, i) => o[k] = a.stats[i]); p.cats[c.name] = o;
     p.tables[c.name] = { labels: c.labels, desc: c.descriptions, vals: a.stats, text: c.text };
   })));
-  // play-by-play: mentions, penalties, forced fumbles, run gaps
+  // finalise names: derive first initial / last name from short forms like "L. Taylor"
+  Object.values(names).forEach(nm => {
+    const src = nm.name || nm.gname || '';
+    if (!nm.last) nm.last = lastName(src.replace(/^[A-Z][a-z]?\.\s*/, '')) || src;
+    if (!nm.first) { const m = (nm.gname || '').match(/^([A-Z][a-z]?)\./); nm.first = m ? m[1] : (nm.name && nm.name.includes(' ') ? nm.name.split(' ')[0] : ''); }
+    if (!nm.name) nm.name = nm.gname || nm.last;
+  });
+  // candidate pool per team for play-by-play name matching (game roster if we have it)
+  T.forEach(t => {
+    const ids = t.gr ? [...t.gr.dressed] : Object.keys(t.ro);
+    const extra = Object.values(G.P).filter(p => p.tid === t.id).map(p => p.id);
+    t.pool = [...new Set(ids.concat(extra))].map(id => names[id]).filter(Boolean);
+  });
+  // play-by-play
   const plays = (d.drives?.previous || []).flatMap(x => x.plays || []).concat(d.drives?.current?.plays || []);
   G.plays = plays;
   const abbr = Object.fromEntries(T.map(t => [t.abbr, t.id]));
@@ -288,115 +369,169 @@ function buildGame(d, lg, aux) {
     const rm = tx.match(/^(?:\([^)]*\)\s*)?([A-Za-z']+)\.\s?([A-Za-z'\-]+(?: (?:Jr\.|II|III|IV))?) (left end|left tackle|left guard|up the middle|right guard|right tackle|right end)\b/);
     if (rm) { const r = resolve(G, rm[1], rm[2]); const ym = tx.match(/for (-?\d+) yards?/); const y = /no gain/.test(tx) ? 0 : ym ? +ym[1] : null; if (r && y != null) runs.push([r[1], rm[3], y]); }
   });
-  pens.forEach(([id, tid, what]) => { const p = G.P[id] || (G.P[id] = mkP(G, id, tid)); if (p) p.pen.push(what); });
-  ffs.forEach(([id, tid]) => { const p = G.P[id] || (G.P[id] = mkP(G, id, tid)); if (p) p.ff++; });
-  G.played = id => !!(G.P[id] && (Object.keys(G.P[id].cats).length || G.P[id].pen.length || G.P[id].ff)) || G.ment.has(id);
-  // lineups
-  T.forEach(t => { G.lineup[t.id] = lg === 'nfl' && t.dc ? depthLineup(G, t) : inferredLineup(G, t); });
+  const dnp = id => T.some(t => t.gr?.dnp.has(id));
+  pens.forEach(([id, tid, what]) => { if (dnp(id)) return; const p = G.P[id] || (G.P[id] = mkP(G, id, tid)); p.pen.push(what); });
+  ffs.forEach(([id, tid]) => { if (dnp(id)) return; const p = G.P[id] || (G.P[id] = mkP(G, id, tid)); p.ff++; });
+  G.dnp = dnp;
+  G.isStarter = id => T.some(t => t.gr?.official && t.gr.starters.has(id));
+  G.played = id => !dnp(id) && (G.isStarter(id) || !!(G.P[id] && (Object.keys(G.P[id].cats).length || G.P[id].pen.length || G.P[id].ff)) || G.ment.has(id));
+  T.forEach(t => {
+    G.lineup[t.id] = t.gr?.official ? officialLineup(G, t) : lg === 'nfl' && t.dc ? depthLineup(G, t) : inferredLineup(G, t);
+    layoutLineup(G.lineup[t.id]);
+  });
   rateAll(G, runs);
   return G;
 }
-function mkP(G, id, tid, ath) {
-  const t = G.byId[tid]; const ro = t?.ro[id];
-  if (!ro && !ath) return null;
-  return { id, tid, name: ath?.displayName || ro?.name, last: ro?.last || (ath?.displayName || '').split(' ').slice(-1)[0], jersey: ath?.jersey || ro?.jersey || '', pos: ro?.pos || '', cats: {}, tables: {}, pen: [], ff: 0, raw: null, r: null, line: '', why: [] };
+const lastName = s => { const w = String(s || '').trim().split(/\s+/); while (w.length > 1 && /^(Jr\.?|Sr\.?|II|III|IV|V)$/i.test(w[w.length - 1])) w.pop(); return w[w.length - 1] || ''; };
+function mkP(G, id, tid) {
+  const nm = G.names[id] || { name: 'Player', last: '' };
+  return { id, tid, name: nm.name, last: nm.last, jersey: nm.jersey || '', pos: nm.gpos && !/^(OL|DL|DB)$/.test(nm.gpos) ? nm.gpos : nm.pos || nm.gpos || '', cats: {}, tables: {}, pen: [], ff: 0, raw: null, r: null, line: '', why: [] };
 }
 function resolve(G, pre, last, tid) {
   pre = String(pre).toLowerCase(); last = String(last).replace(/\s+(Jr\.?|Sr\.?|II|III|IV|V)$/i, '').trim().toLowerCase();
-  const hit = [];
-  (tid ? [G.byId[tid]] : G.T).forEach(t => t && t.idx.forEach(r => {
+  const exact = [], loose = [];
+  (tid ? [G.byId[tid]] : G.T).forEach(t => t && t.pool.forEach(r => {
     const rl = String(r.last || '').replace(/\s+(Jr\.?|Sr\.?|II|III|IV|V)$/i, '').toLowerCase();
-    if (rl === last && String(r.first || r.name).toLowerCase().startsWith(pre)) hit.push([r.id, t.id]);
+    if (rl !== last) return;
+    const f = String(r.first || '').toLowerCase();
+    if (f && f.startsWith(pre)) exact.push([r.id, t.id]); else if (!f) loose.push([r.id, t.id]);
   }));
-  return hit.length === 1 ? hit[0] : null;
+  if (exact.length === 1) return exact[0];
+  if (!exact.length && loose.length === 1) return loose[0];
+  return null;
 }
-const OUT = ['Out', 'Injured Reserve', 'Suspended', 'Physically Unable to Perform', 'Non-Football Injury'];
-const OLK = ['lt', 'lg', 'c', 'rg', 'rt'];
+
+/* lineups — every lineup is { kind, off:[{id,g,key}], def:[...], st:[{id,k}], bench:[{id,abbr}], inactive:[id], names } */
+const KEYG = k => OLK.includes(k) ? 'ol' : /^wr/.test(k) ? 'wr' : /^te/.test(k) ? 'te' : k === 'qb' ? 'qb' : k === 'rb' || k === 'hb' ? 'rb' : k === 'fb' ? 'fb' : /de$|dt$|^nt$|^dl/.test(k) ? 'dl' : /lb$/.test(k) ? 'lb' : /cb$|^nb$/.test(k) ? 'cb' : k === 'ss' || k === 'fs' ? 's' : null;
+function dcKeys(t) {
+  const m = {};
+  (t.dc?.items || []).forEach(it => Object.entries(it.positions || {}).forEach(([k, v]) => (v.athletes || []).forEach(a => { const id = (a.athlete?.$ref || '').match(/athletes\/(\d+)/)?.[1]; if (id && a.rank === 1 && !m[id]) m[id] = k; })));
+  return m;
+}
+function stFromStats(G, t, L) {
+  const cats = [['pk', 'kicking', 'K'], ['p', 'punting', 'P'], ['kr', 'kickReturns', 'KR'], ['pr', 'puntReturns', 'PR']];
+  cats.forEach(([k, cat, ab]) => {
+    const best = Object.values(G.P).filter(p => p.tid === t.id && p.cats[cat]).sort((x, y) => n(Object.values(y.cats[cat])[0]) - n(Object.values(x.cats[cat])[0]))[0];
+    if (best) L.st.push({ id: best.id, k, abbr: ab });
+  });
+  const ls = t.gr ? [...t.gr.dressed].find(id => /LS/.test(t.gr.pos[id] || G.names[id]?.pos || '')) : null;
+  if (ls) L.st.push({ id: ls, k: 'ls', abbr: 'LS' });
+}
+function officialLineup(G, t) {
+  const keys = dcKeys(t);
+  const L = { kind: 'official', off: [], def: [], st: [], bench: [], inactive: [...t.gr.dnp], names: { off: '', def: '' } };
+  [...t.gr.starters].forEach(id => {
+    const ab = t.gr.pos[id] || G.names[id]?.pos || '';
+    let g = grp(ab);
+    const k = keys[id] && KEYG(keys[id]) && (!g || KEYG(keys[id]) === g || (g === 'db' && /cb|s/.test(KEYG(keys[id])))) ? keys[id] : ab.toLowerCase();
+    if (!g || g === 'st') { g = keys[id] && KEYG(keys[id]); }
+    if (!g) { const p = G.P[id]; g = p && (p.cats.defensive || p.cats.interceptions) ? 'db' : p ? 'wr' : null; }
+    if (!g || g === 'st') return;
+    (OFFG.includes(g) ? L.off : L.def).push({ id, g, key: k, sided: OLK.includes(k) });
+  });
+  stFromStats(G, t, L);
+  const sIds = new Set([...L.off, ...L.def].map(s => s.id));
+  [...t.gr.dressed].forEach(id => { if (!sIds.has(id)) L.bench.push({ id, abbr: t.gr.pos[id] || G.names[id]?.pos || '' }); });
+  return L;
+}
 function depthLineup(G, t) {
   const items = t.dc?.items || [];
   const conv = it => Object.entries(it.positions || {}).map(([k, v]) => ({ k, abbr: v.position?.abbreviation || k.toUpperCase(), ath: (v.athletes || []).slice().sort((a, b) => a.rank - b.rank).map(a => (a.athlete?.$ref || '').match(/athletes\/(\d+)/)?.[1]).filter(Boolean) }));
   const off = items.find(i => i.positions?.qb), st = items.find(i => i.positions?.pk || i.positions?.p), def = items.find(i => i !== off && i !== st);
-  const U = { off: off ? conv(off) : [], def: def ? conv(def) : [], st: st ? conv(st) : [], offName: off?.name || '', defName: def?.name || '' };
+  const U = { off: off ? conv(off) : [], def: def ? conv(def) : [], st: st ? conv(st) : [] };
   const live = G.state !== 'pre';
-  const out = id => OUT.includes(G.inj[id]?.status) || (t.ro[id]?.inj && OUT.includes(t.ro[id].inj));
-  const starters = { off: [], def: [], st: [] }, used = new Set(), bench = [];
-  ['off', 'def', 'st'].forEach(u => {
+  const out = id => OUT.includes(G.inj[id]?.status) || OUT.includes(t.ro[id]?.inj);
+  const L = { kind: 'depth', off: [], def: [], st: [], bench: [], inactive: [], names: { off: off?.name || '', def: def?.name || '' } };
+  const used = new Set(), bench = [];
+  ['off', 'def'].forEach(u => {
     U[u].forEach(pos => {
-      const nn = pos.k === 'wr' ? 3 : (u === 'def' && pos.k === 'nb') ? 0 : 1;
-      const cands = pos.ath.filter(id => !used.has(id) || u === 'st');
-      let pick = [];
-      if (u === 'st') {
-        if (pos.k === 'h') return;
-        const cat = { pk: 'kicking', p: 'punting', kr: 'kickReturns', pr: 'puntReturns' }[pos.k];
-        const did = live && cat ? Object.values(G.P).filter(p => p.tid === t.id && p.cats[cat]).sort((x, y) => n(Object.values(y.cats[cat])[0]) - n(Object.values(x.cats[cat])[0]))[0] : null;
-        pick = did ? [did.id] : cands.filter(id => !out(id)).slice(0, 1);
-      }
-      else if (!live) pick = cands.filter(id => !out(id)).slice(0, nn);
-      else if (OLK.includes(pos.k)) {
-        const ok = cands.filter(id => !out(id) || G.played(id));
-        const first = ok[0];
-        const sub = first && !G.played(first) && G.inj[first] ? ok.find(id => G.played(id)) : null;
-        pick = (sub ? [sub] : ok.slice(0, 1));
-      } else {
-        const pl = cands.filter(id => G.played(id));
-        pick = pl.slice(0, nn);
-        for (const id of cands) { if (pick.length >= nn) break; if (!pick.includes(id) && !out(id)) pick.push(id); }
-        pick = pick.sort((a, b) => cands.indexOf(a) - cands.indexOf(b));
-      }
-      pick.forEach((id, i) => { if (u !== 'st') used.add(id); starters[u].push({ k: pos.k === 'wr' ? 'wr' + (i + 1) : pos.k, abbr: pos.abbr, id }); });
-      pos.ath.forEach(id => { if (!pick.includes(id)) bench.push({ u, abbr: pos.abbr, id }); });
+      const nn = pos.k === 'wr' ? 3 : (pos.k === 'nb' || pos.k === 'fb') ? 0 : 1;
+      const cands = pos.ath.filter(id => !used.has(id));
+      let pick;
+      if (!live) pick = cands.filter(id => !out(id)).slice(0, nn);
+      else { pick = cands.filter(id => G.played(id)).slice(0, nn); for (const id of cands) { if (pick.length >= nn) break; if (!pick.includes(id) && !out(id)) pick.push(id); } }
+      pick.forEach(id => { used.add(id); L[u].push({ id, g: KEYG(pos.k) || grp(pos.abbr), key: pos.k, sided: OLK.includes(pos.k) }); });
+      pos.ath.forEach(id => { if (!pick.includes(id)) bench.push({ id, abbr: pos.abbr }); });
     });
   });
-  for (const u of ['off', 'def']) { const drop = u === 'off' ? ['fb', 'hb', 'wr3', 'te2'] : ['nb']; while (starters[u].length > 11) { const dk = drop.find(k => starters[u].some(s => s.k === k)); const i = dk ? starters[u].findIndex(s => s.k === dk) : -1; const j = i >= 0 ? i : starters[u].length - 1; const [x] = starters[u].splice(j, 1); bench.unshift({ u, abbr: x.abbr, id: x.id }); } }
-  const benchU = []; const seen = new Set(starters.off.concat(starters.def).map(s => s.id));
-  bench.forEach(b => { if (!seen.has(b.id) && b.u !== 'st') { seen.add(b.id); benchU.push(b); } });
-  return { kind: 'depth', starters, bench: benchU, names: { off: U.offName, def: U.defName }, out };
+  if (live) stFromStats(G, t, L);
+  else U.st.forEach(pos => { if (['pk', 'p', 'kr', 'pr', 'ls'].includes(pos.k)) { const id = pos.ath.find(x => !out(x)); if (id) L.st.push({ id, k: pos.k, abbr: pos.abbr }); } });
+  const seen = new Set([...L.off, ...L.def].map(s => s.id));
+  bench.forEach(b => { if (!seen.has(b.id)) { seen.add(b.id); L.bench.push(b); } });
+  L.inactive = Object.keys(t.ro).filter(id => out(id));
+  return L;
 }
-const POSG = { qb: ['QB'], rb: ['RB', 'HB', 'FB'], wr: ['WR'], te: ['TE'], dl: ['DE', 'DT', 'DL', 'NT', 'EDGE'], lb: ['LB', 'OLB', 'ILB', 'MLB'], cb: ['CB'], s: ['S', 'FS', 'SS', 'SAF'], db: ['DB'] };
 function inferredLineup(G, t) {
-  const ps = Object.values(G.P).filter(p => p.tid === t.id);
-  const posOf = p => p.pos || '';
-  const by = (arr, f) => arr.slice().sort((a, b) => f(b) - f(a));
-  const used = new Set(), take = (arr, k) => arr.filter(p => !used.has(p.id)).slice(0, k).map(p => (used.add(p.id), p));
-  const qb = take(by(ps.filter(p => p.cats.passing), p => fr(p.cats.passing['completions/passingAttempts'])[1]), 1);
-  const rb = take(by(ps.filter(p => p.cats.rushing && (POSG.rb.includes(posOf(p)) || !posOf(p))), p => n(p.cats.rushing.rushingAttempts)), 1);
+  const ps = Object.values(G.P).filter(p => p.tid === t.id && Object.keys(p.cats).length);
+  const pos = p => (G.names[p.id]?.pos || p.pos || '').toUpperCase();
+  const used = new Set(), by = (a, f) => a.slice().sort((x, y) => f(y) - f(x));
+  const take = (a, k) => a.filter(p => !used.has(p.id)).slice(0, Math.max(0, k)).map(p => (used.add(p.id), p));
   const tgt = p => n(p.cats.receiving?.receivingTargets) || n(p.cats.receiving?.receptions);
-  const wr = take(by(ps.filter(p => p.cats.receiving && posOf(p) === 'WR'), tgt), 3);
-  const te = take(by(ps.filter(p => p.cats.receiving && posOf(p) === 'TE'), tgt), 1);
-  const fillWr = take(by(ps.filter(p => p.cats.receiving), tgt), 3 - wr.length);
-  const tk = p => n(p.cats.defensive?.totalTackles) + 2 * n(p.cats.defensive?.sacks) + n(p.cats.defensive?.passesDefended);
+  const tk = p => n(p.cats.defensive?.totalTackles) + 2 * n(p.cats.defensive?.sacks) + n(p.cats.defensive?.passesDefended) + 2 * n(p.cats.interceptions?.interceptions);
+  const L = { kind: 'inferred', off: [], def: [], st: [], bench: [], inactive: [], names: { off: '', def: '' } };
+  const add = (u, list, g) => list.forEach(p => L[u].push({ id: p.id, g, key: g }));
+  add('off', take(by(ps.filter(p => p.cats.passing), p => fr(p.cats.passing['completions/passingAttempts'])[1]), 1), 'qb');
+  add('off', take(by(ps.filter(p => p.cats.rushing && grp(pos(p)) !== 'qb' && grp(pos(p)) !== 'wr'), p => n(p.cats.rushing.rushingAttempts)), 1), 'rb');
+  add('off', take(by(ps.filter(p => p.cats.receiving && grp(pos(p)) === 'te'), tgt), 1), 'te');
+  const wr = take(by(ps.filter(p => p.cats.receiving && grp(pos(p)) === 'wr'), tgt), 3);
+  add('off', wr.concat(take(by(ps.filter(p => p.cats.receiving), tgt), 3 - wr.length)), 'wr');
   const dps = ps.filter(p => p.cats.defensive || p.cats.interceptions);
-  const dl = take(by(dps.filter(p => POSG.dl.includes(posOf(p))), tk), 4);
-  const lb = take(by(dps.filter(p => POSG.lb.includes(posOf(p))), tk), 3);
-  const cb = take(by(dps.filter(p => POSG.cb.includes(posOf(p))), tk), 2);
-  const sf = take(by(dps.filter(p => POSG.s.includes(posOf(p)) || POSG.db.includes(posOf(p))), tk), 4 - cb.length > 2 ? 2 + (2 - cb.length) : 2);
-  const rest = take(by(dps, tk), 11 - dl.length - lb.length - cb.length - sf.length);
-  const starters = { off: [], def: [], st: [] };
-  qb.forEach(p => starters.off.push({ k: 'qb', abbr: 'QB', id: p.id }));
-  rb.forEach(p => starters.off.push({ k: 'rb', abbr: 'RB', id: p.id }));
-  wr.concat(fillWr).forEach((p, i) => starters.off.push({ k: 'wr' + (i + 1), abbr: 'WR', id: p.id }));
-  te.forEach(p => starters.off.push({ k: 'te', abbr: 'TE', id: p.id }));
-  ['lde', 'ldt', 'rdt', 'rde'].forEach((k, i) => dl[i] && starters.def.push({ k, abbr: 'DL', id: dl[i].id }));
-  ['wlb', 'mlb', 'slb'].forEach((k, i) => lb[i] && starters.def.push({ k, abbr: 'LB', id: lb[i].id }));
-  ['lcb', 'rcb'].forEach((k, i) => cb[i] && starters.def.push({ k, abbr: 'CB', id: cb[i].id }));
-  const dbk = ['ss', 'fs', 'nb', 'lcb2'];
-  sf.forEach((p, i) => starters.def.push({ k: cb.length < 2 && i >= 2 ? (cb.length === 0 ? ['lcb', 'rcb'][i - 2] : 'rcb') : dbk[i], abbr: 'S', id: p.id }));
-  rest.forEach((p, i) => starters.def.push({ k: 'x' + i, abbr: p.pos || 'DEF', id: p.id }));
-  ps.filter(p => p.cats.kicking).slice(0, 1).forEach(p => starters.st.push({ k: 'pk', abbr: 'K', id: p.id }));
-  ps.filter(p => p.cats.punting).slice(0, 1).forEach(p => starters.st.push({ k: 'p', abbr: 'P', id: p.id }));
-  ps.filter(p => p.cats.kickReturns).slice(0, 1).forEach(p => starters.st.push({ k: 'kr', abbr: 'KR', id: p.id }));
-  ps.filter(p => p.cats.puntReturns).slice(0, 1).forEach(p => starters.st.push({ k: 'pr', abbr: 'PR', id: p.id }));
-  const sIds = new Set([...starters.off, ...starters.def].map(s => s.id));
-  const bench = ps.filter(p => !sIds.has(p.id) && Object.keys(p.cats).length).map(p => ({ u: p.cats.defensive ? 'def' : 'off', abbr: p.pos || '', id: p.id }));
-  return { kind: 'inferred', starters, bench, names: { off: '', def: '' }, out: () => false };
+  add('def', take(by(dps.filter(p => grp(pos(p)) === 'dl'), tk), 4), 'dl');
+  add('def', take(by(dps.filter(p => grp(pos(p)) === 'lb'), tk), 3), 'lb');
+  add('def', take(by(dps.filter(p => grp(pos(p)) === 'cb'), tk), 2), 'cb');
+  add('def', take(by(dps.filter(p => grp(pos(p)) === 's' || grp(pos(p)) === 'db'), tk), 2), 's');
+  add('def', take(by(dps, tk), 11 - L.def.length), 'db');
+  stFromStats(G, t, L);
+  const sIds = new Set([...L.off, ...L.def].map(s => s.id));
+  ps.forEach(p => { if (!sIds.has(p.id)) L.bench.push({ id: p.id, abbr: pos(p) }); });
+  return L;
+}
+/* place starters on the field (x/y in %), offense facing up from the line of scrimmage at 50% */
+const OFF_ORDER = ['lt', 'lg', 'c', 'rg', 'rt'];
+const DEF_ORDER = ['lde', 'lolb', 'ldt', 'nt', 'rdt', 'rde', 'rolb', 'wlb', 'lilb', 'mlb', 'rilb', 'slb', 'lcb', 'nb', 'rcb', 'ss', 'fs'];
+const spread = (k, a, b) => k <= 1 ? [(a + b) / 2] : [...Array(k).keys()].map(i => a + (b - a) * i / (k - 1));
+function layoutLineup(L) {
+  // offense
+  const o = L.off, g = x => o.filter(s => s.g === x);
+  const ol = g('ol'), slots = {}, free = [...OFF_ORDER];
+  ol.forEach(s => { if (OFF_ORDER.includes(s.key) && free.includes(s.key)) { slots[s.id] = s.key; free.splice(free.indexOf(s.key), 1); } });
+  const takeSlot = pref => { const k = pref.find(p => free.includes(p)) || free[0]; if (k) free.splice(free.indexOf(k), 1); return k; };
+  ol.forEach(s => { if (slots[s.id]) return; const k = s.key; slots[s.id] = takeSlot(k === 'c' ? ['c'] : /^(g|og|lg|rg)$/.test(k) ? ['lg', 'rg'] : /^(t|ot|lt|rt)$/.test(k) ? ['lt', 'rt'] : OFF_ORDER); s.sided = false; });
+  ol.forEach(s => { s.slot = slots[s.id]; });
+  const olx = ol.length === 5 ? Object.fromEntries(OFF_ORDER.map((k, i) => [k, [25, 37.5, 50, 62.5, 75][i]])) : null;
+  const olSorted = ol.slice().sort((a, b) => OFF_ORDER.indexOf(a.slot) - OFF_ORDER.indexOf(b.slot));
+  const olXs = spread(olSorted.length, olSorted.length > 5 ? 20 : 25, olSorted.length > 5 ? 80 : 75);
+  olSorted.forEach((s, i) => { s.x = olx ? olx[s.slot] : olXs[i]; s.y = 57; s.tight = 1; });
+  const te = g('te'); te.forEach((s, i) => { s.x = i ? 13 : 87; s.y = 65; });
+  const wr = g('wr').sort((a, b) => String(a.key).localeCompare(String(b.key)));
+  const WRP = [[6, 57], [94, 57], [19, 68], [81, 68], [50, 93]];
+  wr.forEach((s, i) => { [s.x, s.y] = WRP[i] || [50, 92]; });
+  g('qb').forEach((s, i) => { s.x = 50 + i * 12; s.y = 70; });
+  const rb = g('rb'), fb = g('fb');
+  if (fb.length && rb.length) { fb.forEach(s => { s.x = 50; s.y = 78; }); rb.forEach((s, i) => { s.x = 50 + i * 14; s.y = 88; }); }
+  else { const backs = rb.concat(fb); const xs = spread(backs.length, 40, 60); backs.forEach((s, i) => { s.x = backs.length > 1 ? xs[i] : 50; s.y = 83; }); }
+  // defense (coordinates from the defense's own point of view, mirrored when drawn)
+  const d = L.def, dg = x => d.filter(s => s.g === x);
+  const ord = a => a.slice().sort((x, y) => (DEF_ORDER.indexOf(x.key) + 1 || 50) - (DEF_ORDER.indexOf(y.key) + 1 || 50));
+  let cb = ord(dg('cb')), sf = ord(dg('s'));
+  dg('db').forEach(s => { if (cb.length < 2) cb.push(s); else sf.push(s); });
+  const dl = ord(dg('dl')), lb = ord(dg('lb'));
+  const dlx = { 1: [50], 2: [38, 62], 3: [32, 50, 68], 4: [25, 42, 58, 75], 5: [20, 35, 50, 65, 80] }[dl.length] || spread(dl.length, 16, 84);
+  dl.forEach((s, i) => { s.x = dlx[i]; s.y = 44; });
+  const lbx = { 1: [50], 2: [36, 64], 3: [26, 50, 74], 4: [24, 42, 60, 78] }[lb.length] || spread(lb.length, 22, 78);
+  lb.forEach((s, i) => { s.x = lbx[i]; s.y = 31; });
+  cb.forEach((s, i) => { [s.x, s.y] = [[7, 40], [93, 40], [12, 24], [88, 24]][i] || [50, 24]; });
+  const sx = { 1: [50], 2: [34, 66], 3: [22, 50, 78] }[sf.length] || spread(sf.length, 18, 82);
+  sf.forEach((s, i) => { s.x = sx[i]; s.y = 14; });
 }
 
+/* ratings */
 /* ratings: Gridiron's own 0–10 model from box score + play-by-play */
 function baseRate(p) {
   const c = p.cats; let r = 6, w = [];
   const add = (v, why) => { r += v; if (Math.abs(v) >= .05) w.push([why, v]); };
   if (c.passing) { const x = c.passing, [cm, at] = fr(x['completions/passingAttempts']), sk = fr(x['sacks-sackYardsLost'])[0];
-    if (at) { add((n(x.passingYards) - at * 6.5) * .012, 'Passing yards vs expected'); add(n(x.passingTouchdowns) * .45, 'Passing TDs'); add(-n(x.interceptions) * .7, 'Interceptions'); add(-sk * .12, 'Sacks taken'); add((cm / at - .64) * 1.5, 'Completion %'); } }
+    if (at) { add((n(x.passingYards) - at * 6.5) * .012, 'Yards per attempt'); add(n(x.passingYards) * .0015, 'Passing volume'); add(n(x.passingTouchdowns) * .4, 'Passing TDs'); add(-n(x.interceptions) * .7, 'Interceptions'); add(-sk * .12, 'Sacks taken'); add((cm / at - .64) * 1.5, 'Completion %'); } }
   if (c.rushing && n(c.rushing.rushingAttempts)) { const x = c.rushing, car = n(x.rushingAttempts), y = n(x.rushingYards); add((y - car * 4.2) * .02 + y * .006, 'Rushing yards'); add(n(x.rushingTouchdowns) * .4, 'Rushing TDs'); }
   if (c.receiving) { const x = c.receiving, rec = n(x.receptions); add(n(x.receivingYards) * .012 + rec * .05, 'Receiving'); add(n(x.receivingTouchdowns) * .4, 'Receiving TDs'); add(-Math.max(0, n(x.receivingTargets) - rec) * .08, 'Incompletions when targeted'); }
   if (c.fumbles) { add(-(n(c.fumbles.fumbles) * .25 + n(c.fumbles.fumblesLost) * .45), 'Fumbles'); add(n(c.fumbles.fumblesRecovered) * .4, 'Fumble recoveries'); }
@@ -410,6 +545,11 @@ function baseRate(p) {
 }
 const fin = r => Math.round(clamp(r > 8 ? 8 + (r - 8) * .6 : r, 3, 10) * 10) / 10;
 const GAP = { 'left end': [['lt', .7]], 'left tackle': [['lt', 1], ['lg', .5]], 'left guard': [['lg', 1], ['c', .5], ['lt', .3]], 'up the middle': [['c', 1], ['lg', .5], ['rg', .5]], 'right guard': [['rg', 1], ['c', .5], ['rt', .3]], 'right tackle': [['rt', 1], ['rg', .5]], 'right end': [['rt', .7]] };
+const GAPSYM = { // when a lineman's side isn't known, credit him for runs on either side
+  t: { 'left end': .35, 'left tackle': .5, 'right tackle': .5, 'right end': .35 },
+  g: { 'left guard': .5, 'right guard': .5, 'up the middle': .25, 'left tackle': .15, 'right tackle': .15 },
+  c: { 'up the middle': 1, 'left guard': .5, 'right guard': .5 }
+};
 function rateAll(G, runs) {
   if (G.state === 'pre') return;
   const tm = {}; (G.d.boxscore?.teams || []).forEach(t => { const m = {}; (t.statistics || []).forEach(x => m[x.name] = x.displayValue); tm[t.team.id] = m; });
@@ -418,37 +558,48 @@ function rateAll(G, runs) {
     const L = G.lineup[t.id], m = tm[t.id] || {}, om = tm[opp(t.id)] || {};
     const offAdj = m.yardsPerPlay ? clamp((n(m.yardsPerPlay) - 5.3) * .3, -.6, .6) : 0;
     const defAdj = om.yardsPerPlay ? clamp((5.3 - n(om.yardsPerPlay)) * .35 + n(om.turnovers) * .1, -.7, .7) : 0;
-    const sideOf = {}; L.starters.off.forEach(s => sideOf[s.id] = 'off'); L.starters.def.forEach(s => sideOf[s.id] = 'def');
-    // O-line
-    const ol = {}; L.starters.off.filter(s => OLK.includes(s.k)).forEach(s => ol[s.k] = { id: s.id, v: 0, car: 0, yds: 0 });
-    runs.filter(x => x[0] === t.id).forEach(([, gap, y]) => GAP[gap].forEach(([k, w], i) => { const o = ol[k]; if (!o) return; o.v += (Math.min(y, 20) - 4) * w; if (i === 0) { o.car++; o.yds += y; } }));
+    const sideOf = {}; L.off.forEach(s => sideOf[s.id] = 'off'); L.def.forEach(s => sideOf[s.id] = 'def');
+    const isStarter = id => !!sideOf[id];
+    // offensive line
+    const ol = L.off.filter(s => s.g === 'ol' && !G.dnp(s.id)).map(s => ({ s, v: 0, car: 0, yds: 0 }));
+    runs.filter(x => x[0] === t.id).forEach(([, gap, y]) => ol.forEach(o => {
+      let w = 0;
+      if (o.s.sided || o.s.slot === 'c') { const hit = (GAP[gap] || []).find(([k]) => k === o.s.slot); w = hit ? hit[1] : 0; }
+      else w = (GAPSYM[/^l?r?t$/.test(o.s.slot) || /t$/.test(o.s.slot) ? 't' : 'g'][gap]) || 0;
+      if (!w) return; o.v += (Math.min(y, 20) - 4) * w; if (w >= .5) { o.car++; o.yds += y; }
+    }));
     const sk = fr(m.sacksYardsLost)[0];
     const oqh = n((G.d.boxscore?.players || []).find(x => x.team.id === opp(t.id))?.statistics?.find(c => c.name === 'defensive')?.totals?.[5]);
     const ypc = n(m.yardsPerRushAttempt);
-    Object.values(ol).forEach(o => {
-      const p = G.P[o.id] || (G.P[o.id] = mkP(G, o.id, t.id)); if (!p) return;
-      const w = [];
-      const a1 = clamp(o.v * .03, -1.2, 1.2); w.push(['Run blocking through his gap', a1]);
-      w.push(sk ? ['Sacks allowed by the line', -sk * .12] : ['Clean pocket: no sacks allowed', .2]); w.push(['QB hits allowed by the line', -oqh * .03]);
-      if (ypc) w.push(['Team rushing average', (ypc - 4.3) * .25]);
-      if (Math.abs(offAdj) >= .05) w.push(['Offensive unit performance', offAdj]);
-      p.raw = 6.1 + w.reduce((s, x) => s + x[1], 0); p.why = w; p.ol = { car: o.car, yds: o.yds, sk, qh: oqh };
-      p.line = `${o.car} run${o.car === 1 ? '' : 's'} behind him for ${o.yds} yds · line allowed ${sk} sack${sk === 1 ? '' : 's'}`;
+    ol.forEach(o => {
+      const p = G.P[o.s.id] || (G.P[o.s.id] = mkP(G, o.s.id, t.id));
+      const w = [['Run blocking ' + (o.s.sided || o.s.slot === 'c' ? 'through his gap' : 'on his side of the line'), clamp(o.v * .025, -.9, .9)]];
+      w.push(sk ? ['Sacks allowed by the line', -Math.min(.6, sk * .09)] : ['Clean pocket: no sacks allowed', .2]);
+      w.push(['QB hits allowed by the line', -Math.min(.3, oqh * .02)]);
+      if (ypc) w.push(['Team rushing average', clamp((ypc - 4.3) * .15, -.3, .3)]);
+      if (Math.abs(offAdj) >= .05) w.push(['Offensive unit performance', offAdj * .5]);
+      p.raw = 6.1 + w.reduce((s, x) => s + x[1], 0); p.why = w; p.ol = { car: o.car, yds: o.yds, sk, qh: oqh, sided: o.s.sided || o.s.slot === 'c' };
+      p.line = `${o.car} run${o.car === 1 ? '' : 's'} his way for ${o.yds} yds · line allowed ${sk} sack${sk === 1 ? '' : 's'}`;
     });
-    L.starters.st.forEach(s => { if (s.k === 'ls' && G.ment.has(s.id) && !G.P[s.id]) { const p = mkP(G, s.id, t.id); if (p) { p.raw = 6.0; p.why = [['Long snapper: clean snaps, no stats recorded', 0]]; p.line = 'Long snapper'; G.P[s.id] = p; } } });
+    // long snapper who appears in the play-by-play
+    L.st.forEach(s => { if (s.k === 'ls' && G.played(s.id) && !G.P[s.id]) { const p = mkP(G, s.id, t.id); p.raw = 6.0; p.why = [['Long snapper: no stats recorded', 0]]; p.line = 'Long snapper'; G.P[s.id] = p; } });
+    // starters who recorded nothing still played
+    [...L.off, ...L.def].forEach(s => { if (!G.P[s.id] && !G.dnp(s.id)) G.P[s.id] = mkP(G, s.id, t.id); });
     Object.values(G.P).filter(p => p.tid === t.id).forEach(p => {
+      if (G.dnp(p.id)) { p.raw = null; p.r = null; return; }
       if (!p.ol && Object.keys(p.cats).length) { const b = baseRate(p); p.raw = b.r; p.why = b.w; p.line = statLine(p); }
       const side = sideOf[p.id] || (p.cats.defensive || p.cats.interceptions ? 'def' : (p.cats.passing || p.cats.rushing || p.cats.receiving || p.ol) ? 'off' : null);
       const adj = side === 'def' ? defAdj : side === 'off' ? offAdj : 0;
-      if (p.raw == null && (sideOf[p.id] || G.played(p.id))) { p.raw = 5.8; p.why = [['Played, no individual stats', -.2]]; p.line = sideOf[p.id] ? 'Starter · no box-score stats' : 'Appeared in the play-by-play'; p.unitOnly = true; }
-      if (p.raw == null) return;
+      if (p.raw == null) {
+        if (isStarter(p.id)) { p.raw = 5.8; p.why = [['Started, no individual stats', -.2]]; p.line = 'Started · no box-score stats'; p.unitOnly = true; }
+        else if (p.pen.length || p.ff || G.ment.has(p.id)) { p.raw = 5.8; p.why = [['Came off the bench, no individual stats', -.2]]; p.line = 'Off the bench'; p.unitOnly = true; }
+        else return;
+      }
       const ua = p.ol ? 0 : p.unitOnly ? adj : adj * .4; if (Math.abs(ua) >= .05) { p.raw += ua; p.why.push([side === 'def' ? 'Defensive unit performance' : 'Offensive unit performance', ua]); }
       if (p.pen.length) { p.raw -= p.pen.length * .35; p.why.push(['Penalties: ' + p.pen.join(', '), -p.pen.length * .35]); p.line += (p.line ? ' · ' : '') + p.pen.length + ' penalt' + (p.pen.length > 1 ? 'ies' : 'y'); }
       if (p.ff) { p.raw += p.ff * .5; p.why.push(['Forced fumbles', p.ff * .5]); p.line += (p.line ? ' · ' : '') + p.ff + ' forced fumble' + (p.ff > 1 ? 's' : ''); }
       p.r = fin(p.raw);
     });
-    // make sure every starter object exists even if roster lookup failed
-    [...L.starters.off, ...L.starters.def].forEach(s => { if (!G.P[s.id]) { const p = mkP(G, s.id, t.id); if (p) { p.r = fin(5.8 + (s.k && OLK.includes(s.k) ? offAdj : 0)); p.line = 'Starter'; G.P[s.id] = p; } } });
   });
   const all = Object.values(G.P).filter(p => p.r != null);
   G.potm = all.sort((a, b) => b.r - a.r)[0];
@@ -471,6 +622,7 @@ const rcol = r => r == null ? '' : r >= 8.5 ? 'var(--r-elite)' : r >= 7 ? 'var(-
 const badge = (r, star) => r == null ? '<span class="rt na">–</span>' : `<span class="rt${star ? ' star' : ''}" style="background:${rcol(r)}">${r.toFixed(1)}</span>`;
 const jn = (num, col) => `<span class="jn" style="background:${esc(col)}">${esc(num || '')}</span>`;
 function injPill(G, id) {
+  if (G.state === 'post') return '';
   const s = G.inj[id]?.status; if (!s) return '';
   const k = /out|reserve|suspend/i.test(s) ? 'O' : /doubt/i.test(s) ? 'D' : /question/i.test(s) ? 'Q' : s[0];
   return `<span class="inj ${k === 'Q' ? 'q' : ''}" title="${esc(s)}">${esc(k === 'O' && /reserve/i.test(s) ? 'IR' : k)}</span>`;
@@ -496,7 +648,9 @@ function hero(G, tabs, tab) {
     sc = `<div class="scorers"><div>${col(A.id)}</div><div>${col(H.id)}</div></div>`;
   }
   const meta = G.comp.notes?.[0]?.headline || G.d.header?.gameNote || (G.d.gameInfo?.venue?.fullName || '');
-  return `<div class="hero"><div class="meta">${esc(meta)}</div><div class="sb">${tm(A)}<div class="mid">${mid}</div>${tm(H)}</div>${sc}
+  const key = 'sc' + G.d.header.id, prev = S.flash[key], now = A.score + '-' + H.score; S.flash[key] = now;
+  const flash = prev && prev !== now ? ' flash' : '';
+  return `<div class="hero${flash}" style="--ga:${A.vis};--gh:${H.vis}"><div class="meta">${esc(meta)}</div><div class="sb">${tm(A)}<div class="mid">${mid}</div>${tm(H)}</div>${sc}
   <div class="tabs" role="tablist">${tabs.map(([k, l]) => `<button role="tab" data-tab="${k}" aria-pressed="${k === tab}">${l}</button>`).join('')}</div></div>`;
 }
 function playShort(p) {
@@ -521,8 +675,9 @@ function factsTab(G) {
   if (state === 'in') {
     const cur = d.drives?.current; const lp = cur?.plays?.[cur.plays.length - 1];
     const sit = G.comp.situation || {};
-    if (cur || lp) h += `<div class="card"><div class="hd"><span class="dot"></span>Live <span class="sp"></span><small>${esc(cur?.team?.abbreviation ? cur.team.abbreviation + ' drive' : '')}</small></div><div class="pad">${cur?.description ? `<div style="font-weight:600;margin-bottom:4px">${esc(cur.description)}</div>` : ''}${lp ? `<div style="color:var(--mute);font-size:13.5px">${esc(lp.text)}</div>` : ''}</div></div>`;
+
   }
+  if (state === 'in') h += fieldTracker(G);
   // win probability
   const wp = d.winprobability || [];
   if (wp.length > 3) h += momentum(G, wp);
@@ -569,8 +724,42 @@ function factsTab(G) {
   ${tv ? `<div class="ir">${ICON.tv}<span>Broadcast</span><small>${esc(tv)}</small></div>` : ''}
   ${ref ? `<div class="ir">${ICON.whistle}<span>Referee</span><small>${esc(ref.displayName || ref.fullName)}</small></div>` : ''}
   </div>`;
+  h += formCard(G);
   if (state === 'pre') h += injuriesCard(G);
   return h;
+}
+function formCard(G) {
+  const lf = G.d.lastFiveGames || [];
+  if (!lf.length) return '';
+  const rows = [G.A, G.H].map(t => {
+    const x = lf.find(l => String(l.team?.id) === String(t.id)); if (!x?.events?.length) return '';
+    return `<div class="ir">${logo(t.team)}<span>${esc(t.short)}</span><span class="form">${x.events.slice(-5).map(e => { const r = e.gameResult || ''; return `<a class="${esc(r)}" href="#m/${G.lg}/${esc(e.id)}" title="${esc((e.atVs || '') + ' ' + (e.opponent?.abbreviation || '') + ' ' + (e.score || ''))}"><i class="${esc(r)}">${esc(r)}</i></a>`; }).join('')}</span></div>`;
+  }).join('');
+  return rows ? `<div class="card"><div class="hd">Recent form <span class="sp"></span><small>last 5, newest right</small></div>${rows}</div>` : '';
+}
+function fieldTracker(G) {
+  const cur = G.d.drives?.current; const lp = cur?.plays?.[cur.plays.length - 1];
+  const sit = G.sb?.situation || {};
+  const offId = cur?.team?.id || sit.possession; if (!offId) return '';
+  const off = G.byId[offId], def = G.T.find(t => t.id !== offId); if (!off) return '';
+  const end = lp?.end || {};
+  const ytez = end.yardsToEndzone ?? sit.yardsToEndzone; if (ytez == null) return '';
+  const ball = 100 - ytez; const dist = end.distance ?? sit.distance; const firstDown = dist != null ? Math.min(100, ball + dist) : null;
+  const st = cur?.plays?.[0]?.start?.yardsToEndzone; const startPos = st != null ? 100 - st : null;
+  const X = v => 8.33 + v * .8333;
+  const dd = end.shortDownDistanceText || sit.shortDownDistanceText || '';
+  const spot = end.possessionText || sit.possessionText || '';
+  return `<div class="card"><div class="hd"><span class="dot"></span>${logo(off.team)}${esc(off.short)} ball <span class="sp"></span><small>${esc([dd, spot].filter(Boolean).join(' at '))}</small></div>
+  <div class="pad"><svg class="ftrack" viewBox="0 0 120 30" preserveAspectRatio="none" role="img" aria-label="Field position">
+  <rect x="0" y="0" width="120" height="30" rx="3" fill="var(--field1)"/>
+  <rect x="0" y="0" width="8.33" height="30" fill="${off.color}"/><rect x="111.67" y="0" width="8.33" height="30" fill="${def.color}"/>
+  ${[10, 20, 30, 40, 50, 60, 70, 80, 90].map(v => `<line x1="${X(v)}" x2="${X(v)}" y1="0" y2="30" stroke="#fff" stroke-opacity="${v === 50 ? .45 : .2}" stroke-width=".4"/>`).join('')}
+  ${startPos != null && startPos < ball ? `<rect x="${X(startPos)}" y="11" width="${X(ball) - X(startPos)}" height="8" fill="#fff" fill-opacity=".28" rx="1"/>` : ''}
+  ${firstDown != null && firstDown < 100 ? `<line x1="${X(firstDown)}" x2="${X(firstDown)}" y1="0" y2="30" stroke="#facc15" stroke-width="1.1"/>` : ''}
+  <line x1="${X(ball)}" x2="${X(ball)}" y1="0" y2="30" stroke="#60a5fa" stroke-width="1.1"/>
+  <ellipse cx="${X(ball)}" cy="15" rx="2.6" ry="1.6" fill="#8b5a2b" stroke="#fff" stroke-width=".4"/></svg>
+  <div class="ftl"><span>${esc(off.abbr)} end zone</span><span>${esc(cur?.description || '')}</span><span>${esc(def.abbr)} end zone →</span></div>
+  ${lp ? `<div class="lastplay"><small>Last play</small>${esc(lp.text)}</div>` : ''}</div></div>`;
 }
 function momentum(G, wp) {
   const { A, H } = G;
@@ -612,66 +801,118 @@ function injuriesCard(G, onlyTid) {
 }
 
 /* lineup tab */
-const OFFXY = { lt: [22, 57], lg: [36, 57], c: [50, 57], rg: [64, 57], rt: [78, 57], te: [91, 59], wr1: [8, 57], wr2: [91, 69], wr3: [14, 67], qb: [50, 70], rb: [50, 84], fb: [36, 78], hb: [50, 84] };
-const DEFXY = { lde: [27, 43], ldt: [42, 43], nt: [50, 43], rdt: [58, 43], rde: [73, 43], lolb: [12, 41], rolb: [88, 41], wlb: [24, 29], lilb: [40, 29], mlb: [50, 29], rilb: [60, 29], slb: [76, 29], lcb: [8, 34], rcb: [92, 34], nb: [17, 22], ss: [33, 13], fs: [67, 13] };
 function lineupTab(G) {
   const k = S.seg.mu || 'a';
+  let h = `<div class="seg" role="group"><button data-seg="mu:a" aria-pressed="${k === 'a'}">${logo(G.A.team)}${esc(G.A.abbr)} offense</button><button data-seg="mu:h" aria-pressed="${k === 'h'}">${logo(G.H.team)}${esc(G.H.abbr)} offense</button><button data-seg="mu:st" aria-pressed="${k === 'st'}">Kicking</button></div>`;
+  if (k === 'st') return h + specialTeams(G) + benchCards(G) + inactiveCard(G);
   const off = k === 'a' ? G.A : G.H, def = k === 'a' ? G.H : G.A;
-  let h = `<div class="seg" role="group"><button data-seg="mu:a" aria-pressed="${k === 'a'}">${logo(G.A.team)}${esc(G.A.abbr)} ball</button><button data-seg="mu:h" aria-pressed="${k === 'h'}">${logo(G.H.team)}${esc(G.H.abbr)} ball</button><button data-seg="mu:st" aria-pressed="${k === 'st'}">Special teams</button></div>`;
-  if (k === 'st') return h + specialTeams(G) + benchCards(G) + injuriesCard(G);
   const Lo = G.lineup[off.id], Ld = G.lineup[def.id];
-  const chips = [];
-  const place = (L, t, map, mirror, unit, fill) => {
-    let extra = 0;
-    L.starters[unit].forEach(s => {
-      let xy = map[s.k];
-      if (!xy) { xy = fill[extra++ % fill.length]; }
-      const x = mirror ? 100 - xy[0] : xy[0];
-      chips.push(chip(G, s.id, t, x, xy[1]));
-    });
-  };
-  place(Lo, off, OFFXY, false, 'off', [[28, 56], [39, 56], [50, 56], [61, 56], [72, 56]]);
-  place(Ld, def, DEFXY, true, 'def', [[50, 20], [17, 22], [83, 22], [50, 11]]);
-  const noOL = Lo.kind === 'inferred';
-  h += `<div class="fieldwrap"><div class="fbar"><span>${logo(def.team)}${esc(def.short)} defense</span><small>${esc(Ld.names.def || (Ld.kind === 'inferred' ? 'from box score' : ''))}</small></div>
-  <div class="field"><span class="lbl" style="top:8px">${esc(def.abbr)} ↓</span><span class="los"></span>${noOL ? '<span class="lbl" style="top:53%;left:50%;transform:translateX(-50%)">Offensive line</span>' : ''}${chips.join('')}<span class="lbl" style="bottom:8px">${esc(off.abbr)} ↑</span></div>
-  <div class="fbar"><span>${logo(off.team)}${esc(off.short)} offense</span><small>${esc(Lo.names.off || (Lo.kind === 'inferred' ? 'from box score' : ''))}</small></div></div>`;
+  const chips = Lo.off.filter(s => s.x != null).map(s => chip(G, s.id, off, s.x, s.y, s.tight)).concat(Ld.def.filter(s => s.x != null).map(s => chip(G, s.id, def, 100 - s.x, s.y)));
+  const noOL = !Lo.off.some(s => s.g === 'ol');
+  const src = L => L.kind === 'official' ? 'official starters' : L.kind === 'depth' ? (G.state === 'pre' ? 'projected' : 'depth chart') : 'from box score';
+  h += `<div class="fieldwrap"><div class="fbar"><span>${logo(def.team)}${esc(def.short)} defense</span><small>${esc(src(Ld))}</small></div>
+  <div class="field"><span class="ez top" style="background:${def.color}">${esc(def.abbr)}</span><span class="los"></span>${noOL ? '<span class="lbl" style="top:55%;left:50%;transform:translateX(-50%)">Offensive line not listed</span>' : ''}${chips.join('')}<span class="ez bot" style="background:${off.color}">${esc(off.abbr)}</span></div>
+  <div class="fbar"><span>${logo(off.team)}${esc(off.short)} offense</span><small>${esc(src(Lo))}</small></div></div>`;
   h += coaches(G);
-  if (G.lg === 'nfl') h += `<p class="note">Starters come from each team's depth chart${G.state === 'pre' ? ', with players ruled out or on IR removed' : ', checked against who actually appeared in the box score and play-by-play. Injured or inactive starters are replaced by the player who took their place'}.</p>`;
-  else h += `<p class="note">College depth charts aren't published, so the lineup is built from who recorded stats. Offensive linemen can't be identified.</p>`;
-  return h + benchCards(G) + injuriesCard(G);
+  const kinds = new Set(G.T.map(t => G.lineup[t.id].kind));
+  h += `<p class="note">${kinds.has('official') ? 'Starters are the official game-day lineup. Inactive players are listed below and are never rated.' : G.state === 'pre' ? 'Projected from each team\'s depth chart, with players ruled out or on injured reserve removed. The official lineup appears at kickoff.' : kinds.has('depth') ? 'Starters from the depth chart, checked against who appeared in the box score and play-by-play.' : 'Built from who recorded stats, because no official lineup was published for this game.'}</p>`;
+  return h + benchCards(G) + inactiveCard(G);
 }
-function chip(G, id, t, x, y) {
-  const p = G.P[id]; const ro = t.ro[id] || {};
-  const name = p?.last || ro.last || '';
-  return `<a class="ch" href="#p/${G.lg}/${esc(id)}/${esc(G.d.header.id)}" style="left:${x}%;top:${y}%"><span class="jw">${injPill(G, id)}${jn(p?.jersey || ro.jersey, t.color)}${G.state !== 'pre' ? badge(p?.r ?? null, G.potm && G.potm.id === id) : ''}</span><span class="ln">${esc(name)}</span></a>`;
+function chip(G, id, t, x, y, tight) {
+  const p = G.P[id]; const nm = G.names[id] || {};
+  return `<a class="ch${x > 84 ? ' rgt' : ''}${tight ? ' tight' : ''}" href="#p/${G.lg}/${esc(id)}/${esc(G.d.header.id)}" style="left:${x}%;top:${y}%"><span class="jw">${injPill(G, id)}${jn(p?.jersey || nm.jersey, t.color)}${G.state !== 'pre' ? badge(p?.r ?? null, G.potm && G.potm.id === id) : ''}</span><span class="ln">${esc(nm.last || p?.last || '')}</span></a>`;
 }
 function specialTeams(G) {
-  const names = { pk: 'Kicker', p: 'Punter', ls: 'Long snapper', h: 'Holder', kr: 'Kick returner', pr: 'Punt returner' };
-  return G.T.slice().sort((a) => a.side === 'away' ? -1 : 1).map(t => {
-    const L = G.lineup[t.id];
-    const rows = L.starters.st.map(s => { const p = G.P[s.id] || { id: s.id, name: t.ro[s.id]?.name, jersey: t.ro[s.id]?.jersey, pos: t.ro[s.id]?.pos, r: null, line: '' }; return `<a class="pr" href="#p/${G.lg}/${esc(s.id)}/${esc(G.d.header.id)}">${jn(p.jersey, t.color)}<span class="pi"><b>${esc(p.name || '')}</b><small>${esc(names[s.k] || s.abbr)}${p.line ? ' · ' + esc(p.line) : ''}</small></span>${G.state !== 'pre' ? badge(p.r) : ''}</a>`; }).join('');
+  const label = { pk: 'Kicker', p: 'Punter', ls: 'Long snapper', kr: 'Kick returner', pr: 'Punt returner' };
+  return [G.A, G.H].map(t => {
+    const rows = G.lineup[t.id].st.map(s => { const p = G.P[s.id]; const nm = G.names[s.id] || {}; return `<a class="pr" href="#p/${G.lg}/${esc(s.id)}/${esc(G.d.header.id)}">${jn(p?.jersey || nm.jersey, t.color)}<span class="pi"><b>${esc(p?.name || nm.name || '')}</b><small>${esc(label[s.k] || s.abbr)}${p?.line && p.line !== 'Long snapper' ? ' · ' + esc(p.line) : ''}</small></span>${G.state !== 'pre' ? badge(p?.r ?? null) : ''}</a>`; }).join('');
     return rows ? `<div class="card"><div class="hd">${logo(t.team)}${esc(t.short)}</div>${rows}</div>` : '';
   }).join('') || '<div class="card empty">No special teams data.</div>';
 }
 function coaches(G) {
   if (!G.A.coach && !G.H.coach) return '';
+  const cur = !S.curYear[G.lg] || +G.d.header.season?.year >= S.curYear[G.lg];
+  if (!cur) return '';
   return `<div class="card coach" style="margin-top:8px;border-radius:14px"><span>Coach <b>${esc(G.A.coach || '—')}</b></span><span><b>${esc(G.H.coach || '—')}</b> Coach</span></div>`;
 }
 function benchCards(G) {
-  return G.T.slice().sort(a => a.side === 'away' ? -1 : 1).map(t => {
+  return [G.A, G.H].map(t => {
     const L = G.lineup[t.id];
-    let list = L.bench.map(b => ({ b, p: G.P[b.id] }));
-    if (G.state !== 'pre') list = list.filter(x => x.p && x.p.r != null).concat(list.filter(x => !(x.p && x.p.r != null)));
-    const show = S.seg['bench' + t.id] ? list : list.slice(0, 8);
+    let list = L.bench.filter(b => !G.dnp(b.id)).map(b => ({ b, p: G.P[b.id] }));
+    if (G.state !== 'pre') list.sort((x, y) => (y.p?.r ?? -1) - (x.p?.r ?? -1));
     if (!list.length) return '';
-    return `<div class="card"><div class="hd">${logo(t.team)}${esc(t.short)} bench <span class="sp"></span><small>${G.state === 'pre' ? 'backups' : 'played first'}</small></div>${show.map(({ b, p }) => {
-      const ro = t.ro[b.id] || {};
-      return `<a class="pr" href="#p/${G.lg}/${esc(b.id)}/${esc(G.d.header.id)}">${jn(p?.jersey || ro.jersey, t.color)}<span class="pi"><b>${esc(p?.name || ro.name || 'Player')}${injPill(G, b.id)}</b><small>${esc(b.abbr || ro.pos || '')}${p?.line ? ' · ' + esc(p.line) : G.state !== 'pre' && !(p && p.r != null) ? ' · no recorded snaps' : ''}</small></span>${G.state !== 'pre' ? badge(p?.r ?? null) : ''}</a>`;
-    }).join('')}${list.length > 8 && !S.seg['bench' + t.id] ? `<button class="pr" data-seg="bench${esc(t.id)}:1" style="justify-content:center;color:var(--brand);font-weight:600">Show all ${list.length}</button>` : ''}</div>`;
+    const open = S.seg['bench' + t.id];
+    const show = open ? list : list.slice(0, 8);
+    const used = list.filter(x => x.p?.r != null).length;
+    return `<div class="card"><div class="hd">${logo(t.team)}${esc(t.short)} bench <span class="sp"></span><small>${G.state === 'pre' ? 'backups' : `${used} of ${list.length} recorded stats`}</small></div>${show.map(({ b, p }) => {
+      const nm = G.names[b.id] || {};
+      return `<a class="pr" href="#p/${G.lg}/${esc(b.id)}/${esc(G.d.header.id)}">${jn(p?.jersey || nm.jersey, t.color)}<span class="pi"><b>${esc(p?.name || nm.name || 'Player')}${injPill(G, b.id)}</b><small>${esc(b.abbr || nm.pos || '')}${p?.line ? ' · ' + esc(p.line) : G.state !== 'pre' ? ' · no recorded stats' : ''}</small></span>${G.state !== 'pre' ? badge(p?.r ?? null) : ''}</a>`;
+    }).join('')}${list.length > 8 ? `<button class="pr more-row" data-seg="bench${esc(t.id)}:${open ? '' : '1'}">${open ? 'Show fewer' : 'Show all ' + list.length}</button>` : ''}</div>`;
   }).join('');
 }
+function inactiveCard(G) {
+  const rows = [G.A, G.H].map(t => {
+    const ids = G.lineup[t.id].inactive || [];
+    if (!ids.length) return '';
+    return `<div class="sub" style="display:flex;align-items:center;gap:8px">${logo(t.team)}${esc(t.short)}</div>` + ids.map(id => { const nm = G.names[id] || t.ro[id] || {}; const inj = G.inj[id]; const cur = !S.curYear[G.lg] || +G.d.header.season?.year >= S.curYear[G.lg]; return `<a class="pr" href="#p/${G.lg}/${esc(id)}">${jn(nm.jersey, t.color)}<span class="pi"><b>${esc(nm.name || nm.gname || 'Player')}</b><small>${esc([nm.gpos || nm.pos, cur && inj ? inj.type : ''].filter(Boolean).join(' · '))}</small></span><small style="color:var(--mute);font-size:12px;white-space:nowrap">${esc(G.lineup[t.id].kind === 'official' ? 'Inactive' : (inj?.status || 'Out'))}</small></a>`; }).join('');
+  }).join('');
+  return rows ? `<div class="card"><div class="hd">${G.state === 'pre' ? 'Ruled out' : 'Did not play'}</div>${rows}<div style="height:6px"></div></div>` : (G.state === 'pre' ? injuriesCard(G) : '');
+}
 
+/* plays tab: drive by drive */
+const DRC = r => /TD|TOUCHDOWN/i.test(r) ? 'var(--r-good)' : /FG|FIELD GOAL/i.test(r) && !/MISS|BLOCK/i.test(r) ? 'var(--r-elite)' : /INT|FUMB|DOWNS|SAFETY|MISS|BLOCK/i.test(r) ? 'var(--r-bad)' : 'var(--mute)';
+function playsTab(G) {
+  const prev = G.d.drives?.previous || [], cur = G.d.drives?.current;
+  const drives = prev.slice(); if (cur && !prev.some(x => x.id === cur.id)) drives.push({ ...cur, live: true });
+  if (!drives.length) return '<div class="card empty">Play-by-play isn\'t available for this game.</div>';
+  const filt = S.seg.pf || 'all';
+  let h = `<div class="chips">${[['all', 'All drives'], ['score', 'Scoring drives'], [G.A.id, G.A.abbr], [G.H.id, G.H.abbr]].map(([k, l]) => `<button data-seg="pf:${k}" aria-pressed="${filt === k}">${esc(l)}</button>`).join('')}</div>`;
+  let list = drives.map((d, i) => ({ d, i }));
+  if (filt === 'score') list = list.filter(x => x.d.isScore);
+  else if (filt !== 'all') list = list.filter(x => x.d.team?.id === filt);
+  list.reverse();
+  let q = null; let body = '';
+  list.forEach(({ d, i }) => {
+    const pq = d.start?.period?.number;
+    if (pq !== q) { q = pq; body += `<div class="qh">${pq > 4 ? 'Overtime' : qLabel(pq) + ' quarter'}</div>`; }
+    const t = G.byId[d.team?.id] || G.A;
+    const ps = d.plays || [];
+    const s0 = ps[0]?.start?.yardsToEndzone, e0 = ps[ps.length - 1]?.end?.yardsToEndzone;
+    const a = s0 != null ? 100 - s0 : null, b = e0 != null ? 100 - e0 : null;
+    const res = d.live ? 'LIVE' : (d.shortDisplayResult || d.displayResult || d.result || '');
+    const open = S.seg['dr' + i] || (d.live && S.seg['dr' + i] !== '');
+    body += `<button class="drv" data-seg="dr${i}:${open ? '' : '1'}" aria-expanded="${!!open}"><span class="dl">${logo(t.team)}</span><span class="dm"><b>${esc(t.abbr)} <span class="dres" style="color:${d.live ? 'var(--live)' : DRC(res)}">${esc(res)}</span></b><small>${esc(d.description || '')} · ${esc(d.start?.text || '')} ${d.start?.clock?.displayValue ? '· ' + esc(d.start.clock.displayValue) : ''}</small>
+      ${a != null && b != null ? `<span class="dbar"><i style="left:${Math.min(a, b)}%;width:${Math.max(1.5, Math.abs(b - a))}%;background:${t.vis}"></i><em style="left:${b}%"></em></span>` : ''}</span><span class="dchev">${open ? '−' : '+'}</span></button>`;
+    if (open) body += `<div class="plays">${ps.slice().reverse().map(p => `<div class="pl2 ${p.scoringPlay ? 'sc' : ''}"><span class="pd">${esc(p.start?.shortDownDistanceText || p.type?.text || '')}<small>${esc(p.clock?.displayValue || '')}</small></span><span class="pt">${esc(p.text || '')}</span></div>`).join('')}</div>`;
+  });
+  return h + `<div class="card">${body || '<div class="empty">No drives match.</div>'}<div style="height:6px"></div></div>`;
+}
+
+/* match view */
+async function vMatch(r) {
+  const gen = S.gen, lg = r.lg;
+  if (!view.querySelector('.hero') || S._mid !== r.id) view.innerHTML = pageHead(LNAME[lg]) + `<div class="hero sk" style="height:240px"></div>`;
+  S._mid = r.id;
+  const G = await loadGame(lg, r.id, true);
+  if (gen !== S.gen) return;
+  S.G = G; const d = G.d;
+  G.sb = S.sb[lg]?.events?.find(e => e.id === r.id)?.competitions?.[0];
+  const tabs = G.state === 'pre' ? [['facts', 'Preview'], ['lineup', 'Lineup'], ['table', 'Table']] : [['facts', 'Facts'], ['plays', 'Plays'], ['lineup', 'Lineup'], ['ratings', 'Ratings'], ['stats', 'Stats'], ['table', 'Table']];
+  const tab = r.tab && tabs.some(t => t[0] === r.tab) ? r.tab : 'facts';
+  let body = '';
+  if (tab === 'facts') body = factsTab(G);
+  else if (tab === 'plays') body = playsTab(G);
+  else if (tab === 'lineup') body = lineupTab(G);
+  else if (tab === 'ratings') body = ratingsTab(G);
+  else if (tab === 'stats') body = statsTab(G);
+  else if (tab === 'table') body = await tableTab(G);
+  if (gen !== S.gen) return;
+  const sy = d.header.season?.year, cur = !S.curYear[lg] || +sy >= S.curYear[lg];
+  const title = `${LNAME[lg]}${cur ? '' : ' ' + sy} · ${d.header.week ? (d.header.season?.type === 3 ? 'Playoffs' : 'Week ' + d.header.week) : ''}`;
+  const share = `<button class="ib" data-share aria-label="Copy link"><svg viewBox="0 0 24 24"><path d="M10 14a4 4 0 0 0 5.66 0l3-3a4 4 0 0 0-5.66-5.66l-1 1M14 10a4 4 0 0 0-5.66 0l-3 3a4 4 0 0 0 5.66 5.66l1-1"/></svg></button>`;
+  render(gen, pageHead(title, share) + hero(G, tabs, tab) + body);
+  schedule(G.state === 'in' ? 15000 : G.state === 'pre' ? 120000 : 600000);
+}
 /* ratings tab */
 function ratingsTab(G) {
   const f = S.seg.rf || 'all', tsel = S.seg.rt || 'both';
@@ -681,12 +922,13 @@ function ratingsTab(G) {
   let h = `<a class="potm" href="#p/${G.lg}/${esc(p0.id)}/${esc(G.d.header.id)}" style="background:linear-gradient(135deg,${t0.color},color-mix(in srgb,${t0.color} 70%,#000))">${jn(p0.jersey, 'transparent')}<span style="flex:1;position:relative;z-index:1"><span class="k">${G.state === 'post' ? 'Player of the match' : 'Top rated so far'}</span><span class="nm">${esc(p0.name)}</span><small>${esc(t0.abbr)} · ${esc(p0.pos)} · ${esc(p0.line)}</small></span>${badge(p0.r)}</a>`;
   h += `<div class="seg"><button data-seg="rt:both" aria-pressed="${tsel === 'both'}">Both</button>${[G.A, G.H].map(t => `<button data-seg="rt:${t.id}" aria-pressed="${tsel === t.id}">${logo(t.team)}${esc(t.abbr)}</button>`).join('')}</div>`;
   h += `<div class="chips">${[['all', 'All'], ['off', 'Offense'], ...(Object.values(G.P).some(p => p.ol) ? [['ol', 'O-line']] : []), ['def', 'Defense'], ['st', 'Special teams']].map(([k, l]) => `<button data-seg="rf:${k}" aria-pressed="${f === k}">${l}</button>`).join('')}</div>`;
-  const unit = p => p.ol ? 'ol' : (p.cats.kicking || p.cats.punting) ? 'st' : (p.cats.defensive || p.cats.interceptions || G.lineup[p.tid].starters.def.some(s => s.id === p.id)) ? 'def' : (p.cats.passing || p.cats.rushing || p.cats.receiving || G.lineup[p.tid].starters.off.some(s => s.id === p.id)) ? 'off' : (p.cats.kickReturns || p.cats.puntReturns) ? 'st' : 'off';
+  const unit = p => p.ol ? 'ol' : (p.cats.kicking || p.cats.punting) ? 'st' : (p.cats.defensive || p.cats.interceptions || G.lineup[p.tid].def.some(s => s.id === p.id)) ? 'def' : (p.cats.passing || p.cats.rushing || p.cats.receiving || G.lineup[p.tid].off.some(s => s.id === p.id)) ? 'off' : (p.cats.kickReturns || p.cats.puntReturns) ? 'st' : 'off';
   if (tsel !== 'both') all = all.filter(p => p.tid === tsel);
   if (f !== 'all') all = all.filter(p => unit(p) === f || (f === 'off' && unit(p) === 'ol'));
   all.sort((a, b) => b.r - a.r);
   h += `<div class="card">${all.map(p => prow(G, p, tsel === 'both')).join('') || '<div class="empty">No players.</div>'}</div>`;
-  h += `<p class="note">Ratings are Gridiron's own 0–10 model; 6.0 is an average game. Skill players are rated from box-score stats. Offensive linemen are graded on run blocking through their gap, sacks and QB hits allowed, and their own penalties. Starters with no stats are rated on how their unit played. Tap any player to see what moved their rating.</p>`;
+  const dn = G.T.reduce((s, t) => s + (G.lineup[t.id].inactive?.length || 0), 0);
+  h += `<p class="note">${dn ? dn + ' inactive players are left out. ' : ''}Ratings are Gridiron's own 0–10 model; 6.0 is an average game. Skill players are rated from box-score stats. Offensive linemen are graded on run blocking through their gap, sacks and QB hits allowed, and their own penalties. Starters with no stats are rated on how their unit played. Tap any player to see what moved their rating.</p>`;
   return h;
 }
 
@@ -739,14 +981,15 @@ async function tableTab(G) {
 }
 
 /* ───────── STANDINGS ───────── */
-async function standingsGroups(lg) {
+const yrq = (lg, y) => y && S.curYear[lg] && +y < S.curYear[lg] ? '&season=' + y : '';
+async function standingsGroups(lg, y) {
   if (lg === 'nfl') {
-    const d = await get(STAND + 'nfl/standings?level=3', 3e5);
+    const d = await get(STAND + 'nfl/standings?level=3' + yrq(lg, y), y ? 864e5 : 3e5);
     const out = [];
     (d.children || []).forEach(conf => (conf.children || []).forEach(div => out.push({ name: div.name, conf: conf.abbreviation || conf.name, rows: entries(div.standings?.entries) })));
     return out;
   }
-  const d = await get(STAND + 'college-football/standings?group=80', 3e5);
+  const d = await get(STAND + 'college-football/standings?group=80' + yrq(lg, y), y ? 864e5 : 3e5);
   return (d.children || []).map(c => ({ name: c.name, rows: entries(c.standings?.entries || (c.children || []).flatMap(x => x.standings?.entries || [])) }));
 }
 function entries(list) {
@@ -763,11 +1006,12 @@ const legend = lg => lg === 'nfl' ? `<div class="legend"><span><i style="backgro
 async function vStandings() {
   const gen = S.gen, lg = S.lg;
   if (!view.querySelector('.card')) view.innerHTML = skeleton();
-  let h = '';
+  const y = S.yr['stand' + lg] || S.curYear[lg];
+  let h = `<div class="mtop">${seasonPicker(lg, y, 'data-season="stand"')}</div>`;
   if (lg === 'nfl') {
     const mode = S.seg.sm || 'div';
     h += `<div class="seg"><button data-seg="sm:div" aria-pressed="${mode === 'div'}">Divisions</button><button data-seg="sm:conf" aria-pressed="${mode === 'conf'}">Conference</button></div>`;
-    const groups = await standingsGroups('nfl');
+    const groups = await standingsGroups('nfl', y);
     if (mode === 'div') h += groups.map(g => standTable(g, S.fav.filter(f => f.lg === lg).map(f => f.id))).join('');
     else {
       ['AFC', 'NFC'].forEach(c => { const rows = groups.filter(g => g.conf === c || g.name.startsWith(c)).flatMap(g => g.rows).sort((a, b) => ((a.seed || 99) - (b.seed || 99)) || (n(b.s.winPercent) - n(a.s.winPercent))); h += standTable({ name: c, rows }, S.fav.filter(f => f.lg === lg).map(f => f.id), true); });
@@ -775,10 +1019,10 @@ async function vStandings() {
     h += legend('nfl');
   } else {
     const mode = S.seg.cm || 'rank';
-    const groups = await standingsGroups('cfb');
+    const groups = await standingsGroups('cfb', y);
     h += `<div class="chips"><button data-seg="cm:rank" aria-pressed="${mode === 'rank'}">Rankings</button>${groups.map((g, i) => `<button data-seg="cm:${i}" aria-pressed="${mode === String(i)}">${esc(g.name.replace(' Conference', '').replace('Atlantic Coast', 'ACC').replace('Southeastern', 'SEC').replace('Mid-American', 'MAC'))}</button>`).join('')}</div>`;
     if (mode === 'rank') {
-      const r = await get(SITE + 'college-football/rankings', 3e5);
+      const r = await get(SITE + 'college-football/rankings' + (yrq(lg, y) ? '?season=' + y : ''), 3e5);
       const pick = S.seg.rk || 0; const polls = r.rankings || [];
       h += `<div class="seg">${polls.slice(0, 3).map((p, i) => `<button data-seg="rk:${i}" aria-pressed="${+pick === i}">${esc(/playoff|cfp/i.test(p.name) ? 'CFP' : /AP/.test(p.shortName || p.name) ? 'AP Top 25' : /coach|afca/i.test(p.name) ? 'Coaches' : (p.shortName || p.name))}</button>`).join('')}</div>`;
       const poll = polls[pick] || polls[0];
@@ -790,17 +1034,34 @@ async function vStandings() {
 }
 
 /* ───────── LEADERS ───────── */
-const LCATS = { passingYards: 'Passing yds', passingTouchdowns: 'Passing TD', quarterbackRating: 'QB rating', rushingYards: 'Rushing yds', rushingTouchdowns: 'Rushing TD', receivingYards: 'Receiving yds', receptions: 'Receptions', receivingTouchdowns: 'Receiving TD', totalTackles: 'Tackles', sacks: 'Sacks', interceptions: 'Interceptions', passesDefended: 'Passes defended', totalPoints: 'Points', totalTouchdowns: 'Touchdowns', puntYards: 'Punt yds', kickoffYards: 'Kickoff yds' };
+const LEAD = [['passingYards', 'Passing yds', 'passing'], ['passingTouchdowns', 'Passing TD', 'passing'], ['QBRating', 'Passer rating', 'passing', 'q'], ['rushingYards', 'Rushing yds', 'rushing'], ['rushingTouchdowns', 'Rushing TD', 'rushing'], ['yardsPerRushAttempt', 'Yards / carry', 'rushing', 'q'], ['receivingYards', 'Receiving yds', 'receiving'], ['receptions', 'Receptions', 'receiving'], ['receivingTouchdowns', 'Receiving TD', 'receiving'], ['totalTackles', 'Tackles', 'defensive'], ['sacks', 'Sacks', 'defensive'], ['tacklesForLoss', 'Tackles for loss', 'defensive'], ['interceptions', 'Interceptions', 'defensiveinterceptions'], ['passesDefended', 'Passes defended', 'defensive'], ['totalTouchdowns', 'Touchdowns', 'scoring'], ['fieldGoalsMade', 'Field goals', 'kicking'], ['grossAvgPuntYards', 'Punt average', 'punting', 'q']];
+async function vLeadersCfb() {
+  const gen = S.gen, lg = 'cfb';
+  const y = S.yr['leadcfb'] || S.curYear.cfb;
+  const d = await get(WEB3 + 'college-football/leaders' + (y ? '?season=' + y : ''), 3e5);
+  if (gen !== S.gen) return;
+  const cats = (d.leaders?.categories || []).filter(c => c.leaders?.length);
+  const cur = cats.find(c => c.name === S.seg.lcc) || cats[0];
+  let h = `<div class="mtop">${seasonPicker(lg, y, 'data-season="lead"')}</div><div class="chips">${cats.map(c => `<button data-seg="lcc:${esc(c.name)}" aria-pressed="${c === cur}">${esc(c.displayName.replace(' Leaders', ''))}</button>`).join('')}</div>`;
+  if (cur) h += `<div class="card"><div class="hd">${esc(cur.displayName)} <span class="sp"></span><small>${esc(y)} season</small></div>${cur.leaders.map((l, i) => { const t = l.team || {}; return `<a class="ld ${i === 0 ? 'top1' : ''}" href="#p/${lg}/${esc(l.athlete.id)}"><span class="n">${i + 1}</span><span class="tt">${logo(t)}<span class="pi"><b>${esc(l.athlete.displayName)}</b><small>${esc([t.abbreviation, l.athlete.position?.abbreviation].filter(Boolean).join(' · '))}</small></span></span><span class="v">${esc(l.displayValue)}</span></a>`; }).join('')}</div>`;
+  else h += '<div class="card empty">No leaders for this season.</div>';
+  render(gen, h); schedule(600000);
+}
 async function vLeaders() {
+  if (S.lg === 'cfb') return vLeadersCfb();
   const gen = S.gen, lg = S.lg;
   if (!view.querySelector('.card')) view.innerHTML = skeleton();
-  const d = await get(WEB3 + LP[lg] + '/leaders', 3e5);
-  const cats = (d.leaders?.categories || []).filter(c => c.leaders?.length);
-  const cur = S.seg.lc && cats.some(c => c.name === S.seg.lc) ? S.seg.lc : cats[0]?.name;
-  let h = `<div class="chips">${cats.map(c => `<button data-seg="lc:${esc(c.name)}" aria-pressed="${c.name === cur}">${esc(LCATS[c.name] || c.displayName)}</button>`).join('')}</div>`;
-  const c = cats.find(x => x.name === cur);
-  if (c) h += `<div class="card"><div class="hd">${esc(c.displayName)} <span class="sp"></span><small>${esc(d.requestedSeason?.displayName || '')} season</small></div>${c.leaders.map((l, i) => { const t = l.team || {}; return `<a class="ld ${i === 0 ? 'top1' : ''}" href="#p/${lg}/${esc(l.athlete.id)}"><span class="n">${i + 1}</span><span class="tt">${logo(t)}<span class="pi"><b>${esc(l.athlete.displayName)}</b><small>${esc([t.abbreviation, l.athlete.position?.abbreviation].filter(Boolean).join(' · '))}</small></span></span><span class="v">${esc(l.displayValue)}</span></a>`; }).join('')}</div>`;
-  else h += '<div class="card empty">No leaders available.</div>';
+  const y = S.yr['lead' + lg] || S.curYear[lg] || new Date().getFullYear();
+  const cur = LEAD.find(c => c[0] === S.seg.lc) || LEAD[0];
+  const [k, label, cat, q] = cur;
+  const d = await get(`${WEB}${LP[lg]}/statistics/byathlete?season=${y}&seasontype=2&limit=25&sort=${cat}.${k}:desc${q ? '&qualified=true' : ''}`, +y < (S.curYear[lg] || 9999) ? 864e5 : 3e5);
+  if (gen !== S.gen) return;
+  const ci = (d.categories || []).find(c => c.name === cat); const idx = ci ? ci.names.indexOf(k) : -1;
+  const gpi = (d.categories || []).find(c => c.name === 'general')?.names.indexOf('gamesPlayed');
+  let h = `<div class="mtop">${seasonPicker(lg, y, 'data-season="lead"')}</div><div class="chips">${LEAD.map(c => `<button data-seg="lc:${c[0]}" aria-pressed="${c[0] === k}">${esc(c[1])}</button>`).join('')}</div>`;
+  const rows = (d.athletes || []).map(a => { const c = a.categories?.find(x => x.name === cat); const gp = a.categories?.find(x => x.name === 'general')?.totals?.[gpi]; return { a: a.athlete, v: c?.totals?.[idx], gp }; }).filter(r => r.v != null && !['', '0', '0.0', '-', '--'].includes(String(r.v)));
+  if (rows.length) h += `<div class="card"><div class="hd">${esc(label)} <span class="sp"></span><small>${esc(y)} regular season</small></div>${rows.map((r, i) => { const t = { logo: r.a.teamLogos?.[0]?.href, abbreviation: r.a.teamShortName }; return `<a class="ld ${i === 0 ? 'top1' : ''}" href="#p/${lg}/${esc(r.a.id)}"><span class="n">${i + 1}</span><span class="tt">${logo(t)}<span class="pi"><b>${esc(r.a.displayName)}</b><small>${esc([r.a.teamShortName, r.a.position?.abbreviation, r.gp ? r.gp + ' games' : ''].filter(Boolean).join(' · '))}</small></span></span><span class="v">${esc(r.v)}</span></a>`; }).join('')}</div>`;
+  else h += '<div class="card empty">No leaders for this season.</div>';
   render(gen, h);
   schedule(600000);
 }
@@ -838,15 +1099,18 @@ async function vTeam(r) {
   const gen = S.gen, lg = r.lg;
   if (S._tid !== r.id) view.innerHTML = pageHead('') + `<div class="th sk" style="height:110px"></div>`;
   S._tid = r.id;
-  const [sch, ros] = await Promise.all([get(SITE + LP[lg] + '/teams/' + r.id + '/schedule', 6e4), soft(get(SITE + LP[lg] + '/teams/' + r.id + '/roster', 6e5))]);
+  const y = S.yr['team' + lg] || S.curYear[lg];
+  const old = !!yrq(lg, y);
+  const [sch, ros] = await Promise.all([get(SITE + LP[lg] + '/teams/' + r.id + '/schedule' + (old ? '?season=' + y : ''), old ? 864e5 : 6e4), soft(get(SITE + LP[lg] + '/teams/' + r.id + '/roster', 6e5))]);
   if (gen !== S.gen) return;
   const team = sch.team; const col = tcol(team);
-  const tabs = [['overview', 'Overview'], ['fixtures', 'Fixtures'], ['squad', 'Squad']].concat(lg === 'nfl' ? [['depth', 'Depth chart']] : []);
+  const tabs = [['overview', 'Overview'], ['fixtures', 'Fixtures'], ['stats', 'Stats']].concat(old ? [] : [['squad', 'Squad']]).concat(lg === 'nfl' && !old ? [['depth', 'Depth chart']] : []);
   const tab = tabs.some(t => t[0] === r.tab) ? r.tab : 'overview';
   const fav = isFav(lg, team.id);
   let h = pageHead(team.displayName, `<button class="ib ${fav ? 'on' : ''}" data-favteam="${esc(team.id)}" aria-label="${fav ? 'Unfollow' : 'Follow'}">${ICON.star}</button>`);
-  h += `<div class="th" style="background:linear-gradient(135deg,${col},color-mix(in srgb,${col} 65%,#000))"><span class="logobg">${logo({ ...team, logo: team.logo }, 'lo', true)}</span><div style="position:relative;z-index:1"><h1>${esc(team.displayName)}</h1><small>${esc(team.recordSummary || '')}${team.standingSummary ? ' · ' + esc(team.standingSummary) : ''}</small><button class="follow ${fav ? 'on' : ''}" data-favteam="${esc(team.id)}">${fav ? '✓ Following' : '+ Follow'}</button></div></div>`;
-  h += `<div class="tabs" style="margin:10px 0 0;border:0">${tabs.map(([k, l]) => `<button data-tab="${k}" aria-pressed="${k === tab}">${l}</button>`).join('')}</div>`;
+  h += `<div class="th" style="background:linear-gradient(135deg,${col},color-mix(in srgb,${col} 65%,#000))"><span class="logobg">${logo({ ...team, logo: team.logo }, 'lo', true)}</span><div style="position:relative;z-index:1"><h1>${esc(team.displayName)}</h1><small>${old ? (() => { const w = (sch.events || []).filter(e => e.seasonType?.type !== 3 && e.competitions?.[0]?.status?.type?.state === 'post'); let W = 0, L = 0, T = 0; w.forEach(e => { const c = e.competitions[0]; const me = c.competitors.find(x => x.team.id === team.id); const op = c.competitors.find(x => x !== me); me?.winner ? W++ : op?.winner ? L++ : T++; }); return esc(`${y} season · ${W}-${L}${T ? '-' + T : ''}`); })() : esc(team.recordSummary || '') + (team.standingSummary ? ' · ' + esc(team.standingSummary) : '')}</small><button class="follow ${fav ? 'on' : ''}" data-favteam="${esc(team.id)}">${fav ? '✓ Following' : '+ Follow'}</button></div></div>`;
+  h += `<div class="mtop">${seasonPicker(lg, y, 'data-season="team"')}</div>`;
+  h += `<div class="tabs" style="margin:6px 0 0;border:0">${tabs.map(([k, l]) => `<button data-tab="${k}" aria-pressed="${k === tab}">${l}</button>`).join('')}</div>`;
   const evs = (sch.events || []).map(e => { const c = e.competitions[0]; const me = c.competitors.find(x => x.team.id === team.id) || c.competitors[0]; const op = c.competitors.find(x => x !== me); return { e, c, me, op, st: c.status.type.state, date: new Date(e.date) }; });
   const fx = x => {
     const res = x.st === 'post' ? (x.me.winner ? 'W' : x.op.winner ? 'L' : 'T') : '';
@@ -866,6 +1130,12 @@ async function vTeam(r) {
     const groups = {}; evs.forEach(x => { const k = x.e.seasonType?.name || 'Season'; (groups[k] = groups[k] || []).push(x); });
     h += Object.entries(groups).map(([k, list]) => `<div class="card"><div class="hd">${esc(k)}</div>${list.map(fx).join('')}</div>`).join('') || '<div class="card empty">No fixtures.</div>';
     if (sch.byeWeek) h += `<p class="note">Bye: week ${esc(sch.byeWeek)}</p>`;
+  } else if (tab === 'stats') {
+    const ts = await soft(get(SITE + LP[lg] + '/teams/' + team.id + '/statistics' + (old ? '?season=' + y : ''), 3e5));
+    const cats = ts?.results?.stats?.categories || [];
+    const pick = { passing: ['netPassingYards', 'passingTouchdowns', 'completionPct', 'interceptions', 'sacks', 'yardsPerPassAttempt', 'QBRating'], rushing: ['rushingYards', 'rushingTouchdowns', 'yardsPerRushAttempt', 'rushingAttempts', 'longRushing', 'rushingFumblesLost'], defensive: ['totalTackles', 'sacks', 'tacklesForLoss', 'passesDefended', 'QBHits', 'defensiveTouchdowns'], defensiveInterceptions: ['interceptions', 'interceptionYards', 'interceptionTouchdowns'], miscellaneous: ['firstDowns', 'thirdDownConvPct', 'fourthDownConvPct', 'redzoneScoringPct', 'totalPenaltyYards', 'turnOverDifferential', 'possessionTimeSeconds'], scoring: ['totalPoints', 'totalPointsPerGame', 'totalTouchdowns', 'fieldGoals'], kicking: ['fieldGoalsMade', 'fieldGoalPct', 'longFieldGoalMade', 'extraPointPct'], punting: ['grossAvgPuntYards', 'netAvgPuntYards', 'puntsInside20'], returning: ['kickReturnYards', 'yardsPerKickReturn', 'puntReturnYards', 'yardsPerPuntReturn'] };
+    const fmtv = (k, v) => k === 'possessionTimeSeconds' ? (() => { const g = n(String(v).replace(/,/g, '')); const pg = g / Math.max(1, (sch.events || []).filter(e => e.competitions?.[0]?.status?.type?.state === 'post').length); return Math.floor(pg / 60) + ':' + String(Math.round(pg % 60)).padStart(2, '0') + ' /gm'; })() : v;
+    h += cats.map(c => { const want = pick[c.name]; const stats = want ? want.map(k => c.stats.find(x => x.name === k)).filter(Boolean) : c.stats.slice(0, 6); return stats.length ? `<div class="card"><div class="hd">${esc(c.displayName)}</div><div class="sg">${stats.map(x => `<div><b>${esc(fmtv(x.name, x.displayValue))}</b><span>${esc(x.name === 'possessionTimeSeconds' ? 'Time of possession' : x.displayName)}</span></div>`).join('')}</div></div>` : ''; }).join('') || '<div class="card empty">Team stats unavailable.</div>';
   } else if (tab === 'squad') {
     const ri = rosterInfo(ros);
     const groups = (ros?.athletes || []).map(g => ({ name: g.position === 'specialTeam' ? 'Special teams' : g.position ? g.position[0].toUpperCase() + g.position.slice(1) : 'Players', items: (g.items || []).map(a => ri.m[a.id]).filter(Boolean) }));
@@ -882,81 +1152,173 @@ async function vTeam(r) {
 }
 
 /* ───────── PLAYER ───────── */
+S.prog = {};
+async function ratePlayerSeason(lg, pid, ids, key, gen) {
+  if (S.prog[key]?.running || S.prog[key]?.done) return;
+  S.prog[key] = { running: true, done: 0, total: ids.length };
+  const todo = ids.filter(id => !S.games[id]);
+  S.prog[key].done = ids.length - todo.length;
+  for (let i = 0; i < todo.length; i += 3) {
+    await Promise.all(todo.slice(i, i + 3).map(id => soft(loadGame(lg, id)).then(() => { S.prog[key].done++; })));
+    if (S.r?.v === 'player' && S.r.id === pid && gen === S.gen) { const b = document.querySelector('.prog i'); if (b) b.style.width = Math.round(S.prog[key].done / ids.length * 100) + '%'; }
+  }
+  S.prog[key] = { done: ids.length, total: ids.length, finished: true };
+  if (S.r?.v === 'player' && S.r.id === pid) route(true);
+}
 async function vPlayer(r) {
   const gen = S.gen, lg = r.lg;
-  if (S._pid !== r.id) view.innerHTML = pageHead('') + `<div class="th sk" style="height:110px"></div>`;
+  if (S._pid !== r.id) { view.innerHTML = pageHead('') + `<div class="th sk" style="height:110px"></div>`; }
   S._pid = r.id;
-  const [bio, ov, gl] = await Promise.all([soft(get(WEB + LP[lg] + '/athletes/' + r.id, 6e5)), soft(get(WEB + LP[lg] + '/athletes/' + r.id + '/overview', 3e5)), soft(get(WEB + LP[lg] + '/athletes/' + r.id + '/gamelog', 3e5))]);
+  const ysel = S.yr['pl' + r.id];
+  const [bio, ov, gl, car] = await Promise.all([
+    soft(get(WEB + LP[lg] + '/athletes/' + r.id, 6e5)), soft(get(WEB + LP[lg] + '/athletes/' + r.id + '/overview', 3e5)),
+    soft(get(WEB + LP[lg] + '/athletes/' + r.id + '/gamelog' + (ysel ? '?season=' + ysel : ''), ysel ? 864e5 : 3e5)), soft(get(WEB + LP[lg] + '/athletes/' + r.id + '/stats', 864e5))]);
   if (gen !== S.gen) return;
   const a = bio?.athlete;
   const G = r.from ? (S.games[r.from] || await soft(loadGame(lg, r.from))) : null;
   if (gen !== S.gen) return;
   const gp = G?.P[r.id];
-  if (!a && !gp) { render(gen, pageHead('Player') + '<div class="card empty">Player not found.</div>'); return; }
-  const team = a?.team || (gp ? G.byId[gp.tid]?.team : null) || {};
+  const nm0 = G?.names[r.id];
+  if (!a && !gp && !nm0) { render(gen, pageHead('Player') + '<div class="card empty">Player not found.</div>'); return; }
+  const team = a?.team || (gp || nm0 ? G.byId[(gp || nm0).tid]?.team : null) || {};
   const col = tcol(team);
-  const name = a?.displayName || gp?.name;
+  const name = a?.displayName || gp?.name || nm0?.name;
+  const tabs = [['overview', 'Overview'], ['ratings', 'Ratings'], ['log', 'Game log'], ['career', 'Career']];
+  const tab = S.seg['pt'] && tabs.some(t => t[0] === S.seg.pt) ? S.seg.pt : 'overview';
   let h = pageHead(name);
-  h += `<div class="th" style="background:linear-gradient(135deg,${col},color-mix(in srgb,${col} 65%,#000))">${jn(a?.jersey || gp?.jersey, 'transparent')}<div style="position:relative;z-index:1;flex:1"><h1>${esc(name)}</h1><small>${esc([a?.position?.displayName || gp?.pos, team.displayName].filter(Boolean).join(' · '))}</small></div>${team.id ? `<a href="#t/${lg}/${esc(team.id)}" class="logobg" style="position:relative;z-index:1">${logo(team, 'lo', true)}</a>` : ''}</div>`;
-  if (a) {
-    const kv = [[a.age, 'Age'], [a.displayHeight, 'Height'], [a.displayWeight, 'Weight'], [a.college?.shortName || a.college?.name || a.collegeTeam?.location, 'College'], [a.displayExperience, 'Experience'], [a.displayDraft ? a.displayDraft.replace(/: /, ' · ') : (a.debutYear ? 'Debut ' + a.debutYear : ''), 'Draft']].filter(x => x[0]);
-    h += `<div class="card"><div class="kv">${kv.map(([v, l]) => `<div><b>${esc(v)}</b><span>${esc(l)}</span></div>`).join('')}</div></div>`;
-    if (a.injuries?.[0]) h += `<div class="err">${esc(a.injuries[0].status)}${a.injuries[0].details?.type ? ' · ' + esc(a.injuries[0].details.type) : ''}</div>`;
-  }
-  // this match
-  if (gp) {
-    const opp = G.T.find(t => t.id !== gp.tid);
-    h += `<div class="card"><div class="hd">This match <span class="sp"></span><small>${esc(G.byId[gp.tid]?.abbr)} vs ${esc(opp?.abbr)}</small>${badge(gp.r)}</div>`;
-    if (gp.why?.length) h += `<div class="pad" style="padding-top:2px">${gp.why.filter(w => Math.abs(w[1]) >= .05).sort((x, y) => Math.abs(y[1]) - Math.abs(x[1])).map(([k, v]) => `<div style="display:flex;justify-content:space-between;gap:10px;padding:5px 0;font-size:13.5px;border-top:1px solid var(--line)"><span>${esc(k)}</span><b style="color:${v >= 0 ? 'var(--r-good)' : 'var(--r-bad)'};white-space:nowrap">${v >= 0 ? '+' : ''}${v.toFixed(2)}</b></div>`).join('')}<div style="font-size:12px;color:var(--mute);padding-top:6px">Starts from 6.0. Scores above 8 are compressed so 10.0 stays rare.</div></div>`;
-    h += Object.entries(gp.tables).map(([k, c]) => `<div class="sub">${esc((c.text || k).replace(G.byId[gp.tid]?.name || '', '').trim())}</div><div class="sg">${c.labels.map((l, i) => `<div><b>${esc(c.vals[i])}</b><span>${esc(c.desc?.[i] || l)}</span></div>`).join('')}</div>`).join('');
-    if (gp.ol) h += `<div class="sub">Blocking (from play-by-play)</div><div class="sg"><div><b>${gp.ol.car}</b><span>Runs through his gap</span></div><div><b>${gp.ol.yds}</b><span>Yards on those runs</span></div><div><b>${gp.ol.car ? (gp.ol.yds / gp.ol.car).toFixed(1) : '0.0'}</b><span>Yards per carry</span></div><div><b>${gp.ol.sk}</b><span>Sacks allowed by line</span></div><div><b>${gp.ol.qh}</b><span>QB hits allowed by line</span></div></div>`;
-    if (gp.pen.length || gp.ff) h += `<div class="sub">From the play-by-play</div><div class="sg"><div><b>${gp.pen.length}</b><span>Penalties${gp.pen.length ? ': ' + esc(gp.pen.join(', ')) : ''}</span></div><div><b>${gp.ff}</b><span>Forced fumbles</span></div></div>`;
-    h += `</div>`;
-  }
-  // season
-  const st = ov?.statistics;
-  if (st?.splits?.length) {
-    const si = Math.min(+(S.seg.ps || 0), st.splits.length - 1);
-    const sp = st.splits[si];
-    h += `<div class="card"><div class="hd">Season stats</div><div class="chips" style="padding:0 16px 8px">${st.splits.map((s, i) => `<button data-seg="ps:${i}" aria-pressed="${i === si}">${esc(s.displayName)}</button>`).join('')}</div><div class="sg">${(st.labels || []).map((l, i) => `<div><b>${esc(sp.stats[i])}</b><span>${esc(st.displayNames?.[i] || l)}</span></div>`).join('')}</div></div>`;
-  }
-  // game log
+  h += `<div class="th" style="background:linear-gradient(135deg,${col},color-mix(in srgb,${col} 62%,#000))">${jn(a?.jersey || gp?.jersey || nm0?.jersey, 'transparent')}<div style="position:relative;z-index:1;flex:1"><h1>${esc(name)}</h1><small>${esc([a?.position?.displayName || gp?.pos || nm0?.pos, team.displayName].filter(Boolean).join(' · '))}</small></div>${team.id ? `<a href="#t/${lg}/${esc(team.id)}" class="logobg" style="position:relative;z-index:1">${logo(team, 'lo', true)}</a>` : ''}</div>`;
+  h += `<div class="tabs" style="margin:6px 0 0;border:0">${tabs.map(([k, l]) => `<button data-seg="pt:${k}" aria-pressed="${k === tab}">${l}</button>`).join('')}</div>`;
+  // game list for the selected season (regular season + playoffs)
   const evm = gl?.events || {};
-  const reg = gl?.seasonTypes?.[0];
-  if (reg?.categories?.length) {
-    const labels = gl.labels || [], keep = labels.slice(0, 6);
-    const rowsBy = {}; reg.categories.forEach(c => (c.events || []).forEach(e => rowsBy[e.eventId] = e.stats));
-    const ids = Object.keys(rowsBy).sort((x, y) => new Date(evm[y]?.gameDate) - new Date(evm[x]?.gameDate));
-    const rated = ids.slice(0, 6).map(id => S.games[id]?.P[r.id]?.r ?? null);
-    const rs = rated.filter(x => x != null);
-    if (rs.length >= 2) h += `<div class="card"><div class="hd">Recent ratings <span class="sp"></span><small>avg ${(rs.reduce((s, x) => s + x, 0) / rs.length).toFixed(1)}</small></div><div class="pad" style="display:flex;gap:8px;overflow-x:auto">${ids.slice(0, 6).map((id, i) => rated[i] == null ? '' : `<a href="#m/${lg}/${esc(id)}/ratings" style="display:grid;justify-items:center;gap:4px;min-width:46px">${badge(rated[i])}<small style="font-size:11px;color:var(--mute)">${esc(evm[id]?.atVs === '@' ? '@' : 'v')} ${esc(evm[id]?.opponent?.abbreviation || '')}</small></a>`).join('')}</div></div>`;
-    h += `<div class="card"><div class="hd">Game log <span class="sp"></span><small>${esc(reg.displayName || '')}</small></div><div class="tw"><table class="ptab"><thead><tr><th>Game</th><th>RTG</th>${keep.map((l, i) => `<th title="${esc(gl.displayNames?.[i] || '')}">${esc(l)}</th>`).join('')}</tr></thead><tbody>${ids.map((id, k) => { const e = evm[id] || {}; const rr = S.games[id]?.P[r.id]?.r; return `<tr><td><a href="#m/${lg}/${esc(id)}" style="display:flex;align-items:center;gap:6px">${e.gameResult ? `<span class="res ${esc(e.gameResult)}">${esc(e.gameResult)}</span>` : ''}${esc(e.atVs || '')} ${esc(e.opponent?.abbreviation || '')}</a></td><td>${rr != null ? badge(rr) : k < 6 && !S._glDone?.[r.id] ? '<span class="rt na">…</span>' : '<span class="rt na">–</span>'}</td>${keep.map((_, i) => `<td>${esc(rowsBy[id][i])}</td>`).join('')}</tr>`; }).join('')}</tbody></table></div></div>`;
-    S._glIds = ids.slice(0, 6);
+  const rowsBy = {}; (gl?.seasonTypes || []).forEach(st => (st.categories || []).forEach(c => (c.events || []).forEach(e => { if (!rowsBy[e.eventId]) rowsBy[e.eventId] = e.stats; })));
+  const ids = Object.keys(rowsBy).sort((x, y) => new Date(evm[y]?.gameDate) - new Date(evm[x]?.gameDate));
+  const seasonName = gl?.seasonTypes?.[0]?.displayName?.replace(/ (Regular Season|Postseason)$/, '') || '';
+  const key = r.id + ':' + (ysel || 'cur');
+  const rat = id => S.games[id]?.P[r.id]?.r ?? null;
+  const seasonSel = () => { const f = (gl?.filters || []).find(x => x.name === 'season'); if (!f?.options?.length) return ''; return `<label class="season"><span class="sr">Season</span><select data-season="pl:${esc(r.id)}">${f.options.map(o => `<option value="${esc(o.value)}" ${String(o.value) === String(ysel || f.value) ? 'selected' : ''}>${esc(o.displayValue)} season</option>`).join('')}</select></label>`; };
+  if (tab === 'overview') {
+    if (a) {
+      const kv = [[a.age, 'Age'], [a.displayHeight, 'Height'], [a.displayWeight, 'Weight'], [a.college?.shortName || a.college?.name || a.collegeTeam?.location, 'College'], [a.displayExperience, 'Experience'], [a.displayDraft ? a.displayDraft.replace(/: /, ' · ') : (a.debutYear ? 'Debut ' + a.debutYear : ''), 'Draft']].filter(x => x[0]);
+      h += `<div class="card"><div class="kv">${kv.map(([v, l]) => `<div><b>${esc(v)}</b><span>${esc(l)}</span></div>`).join('')}</div></div>`;
+      if (a.injuries?.[0]) h += `<div class="err">${esc(a.injuries[0].status)}${a.injuries[0].details?.type ? ' · ' + esc(a.injuries[0].details.type) : ''}</div>`;
+    }
+    if (G && (gp || G.dnp(r.id))) {
+      const opp = G.T.find(t => t.id !== (gp || nm0).tid);
+      if (G.dnp(r.id)) h += `<div class="card"><div class="hd">This match <span class="sp"></span><small>vs ${esc(opp?.abbr)}</small></div><div class="pad">Inactive for this game, so there's no rating.</div></div>`;
+      else {
+        h += `<div class="card"><div class="hd">This match <span class="sp"></span><small>vs ${esc(opp?.abbr)}</small>${badge(gp.r)}</div>`;
+        if (gp.why?.length) h += `<div class="pad" style="padding-top:2px">${gp.why.filter(w => Math.abs(w[1]) >= .05).sort((x, y) => Math.abs(y[1]) - Math.abs(x[1])).map(([k, v]) => `<div class="why"><span>${esc(k)}</span><b style="color:${v >= 0 ? 'var(--r-good)' : 'var(--r-bad)'}">${v >= 0 ? '+' : ''}${v.toFixed(2)}</b></div>`).join('')}<div style="font-size:12px;color:var(--mute);padding-top:6px">Starts from 6.0. Scores above 8 are compressed so 10.0 stays rare.</div></div>`;
+        h += Object.entries(gp.tables).map(([k, c]) => `<div class="sub">${esc((c.text || k).replace(G.byId[gp.tid]?.name || '', '').trim())}</div><div class="sg">${c.labels.map((l, i) => `<div><b>${esc(c.vals[i])}</b><span>${esc(c.desc?.[i] || l)}</span></div>`).join('')}</div>`).join('');
+        if (gp.ol) h += `<div class="sub">Blocking (from play-by-play)</div><div class="sg"><div><b>${gp.ol.car}</b><span>Runs ${gp.ol.sided ? 'through his gap' : 'on his side'}</span></div><div><b>${gp.ol.yds}</b><span>Yards on those runs</span></div><div><b>${gp.ol.car ? (gp.ol.yds / gp.ol.car).toFixed(1) : '0.0'}</b><span>Yards per carry</span></div><div><b>${gp.ol.sk}</b><span>Sacks allowed by line</span></div><div><b>${gp.ol.qh}</b><span>QB hits allowed by line</span></div></div>`;
+        if (gp.pen.length || gp.ff) h += `<div class="sub">From the play-by-play</div><div class="sg"><div><b>${gp.pen.length}</b><span>Penalties${gp.pen.length ? ': ' + esc(gp.pen.join(', ')) : ''}</span></div><div><b>${gp.ff}</b><span>Forced fumbles</span></div></div>`;
+        h += `</div>`;
+      }
+    }
+    const recent = ids.slice(0, 6).filter(id => rat(id) != null);
+    if (recent.length >= 2) h += `<div class="card"><div class="hd">Recent ratings <span class="sp"></span><button class="more" data-seg="pt:ratings" style="color:var(--brand);font-size:13px;font-weight:600">Season ›</button></div><div class="pad rstrip">${ids.slice(0, 6).map(id => rat(id) == null ? '' : `<a href="#m/${lg}/${esc(id)}/ratings">${badge(rat(id))}<small>${esc(evm[id]?.atVs === '@' ? '@' : 'v')} ${esc(evm[id]?.opponent?.abbreviation || '')}</small></a>`).join('')}</div></div>`;
+    const st = ov?.statistics;
+    if (st?.splits?.length) {
+      const si = Math.min(+(S.seg.ps || 0), st.splits.length - 1); const sp = st.splits[si];
+      h += `<div class="card"><div class="hd">Season stats</div><div class="chips" style="padding:0 16px 8px">${st.splits.map((x, i) => `<button data-seg="ps:${i}" aria-pressed="${i === si}">${esc(x.displayName)}</button>`).join('')}</div><div class="sg">${(st.labels || []).map((l, i) => `<div><b>${esc(sp.stats[i])}</b><span>${esc(st.displayNames?.[i] || l)}</span></div>`).join('')}</div></div>`;
+    }
+    if (!st && !ids.length && !gp) h += '<div class="card empty">No stats this season.</div>';
+    if (!S.prog[key]?.finished && ids.length) ratePlayerSeason(lg, r.id, ids.slice(0, 6), key + ':recent', gen);
+  } else if (tab === 'ratings') {
+    h += `<div class="mtop">${seasonSel()}</div>`;
+    const prog = S.prog[key];
+    if (!ids.length) h += '<div class="card empty">No games this season.</div>';
+    else if (!prog?.finished) {
+      h += `<div class="card pad" style="padding:20px"><b>Rating all ${ids.length} games…</b><div class="prog"><i style="width:${prog ? Math.round(prog.done / prog.total * 100) : 3}%"></i></div><div class="note" style="margin:8px 0 0">Each game is rebuilt from its box score, official lineup and play-by-play.</div></div>`;
+      ratePlayerSeason(lg, r.id, ids, key, gen);
+    } else {
+      const games = ids.slice().reverse().map(id => ({ id, r: rat(id), e: evm[id] || {} }));
+      const rated = games.filter(g => g.r != null);
+      const avg = rated.length ? rated.reduce((s, g) => s + g.r, 0) / rated.length : null;
+      const best = rated.slice().sort((a, b) => b.r - a.r)[0];
+      h += `<div class="card"><div class="ravg"><div>${avg != null ? `<span class="rt big" style="background:${rcol(avg)}">${avg.toFixed(2)}</span>` : '<span class="rt na big">–</span>'}<span>Season average</span></div><div><b>${rated.length}</b><span>Games rated</span></div><div><b>${games.length - rated.length}</b><span>Did not play</span></div>${best ? `<div><b>${best.r.toFixed(1)}</b><span>Best · ${esc(best.e.atVs || '')} ${esc(best.e.opponent?.abbreviation || '')}</span></div>` : ''}</div>
+      <div class="rchart">${games.map(g => `<a href="#m/${lg}/${esc(g.id)}/ratings" class="rb ${g.r == null ? 'dnp' : ''}" title="${esc((g.e.atVs || '') + ' ' + (g.e.opponent?.abbreviation || ''))}"><span class="bar" style="height:${g.r == null ? 6 : Math.max(8, (g.r - 3) / 7 * 100)}%;background:${g.r == null ? 'var(--s3)' : rcol(g.r)}">${g.r != null ? `<em>${g.r.toFixed(1)}</em>` : ''}</span><small>${esc(g.e.opponent?.abbreviation || '')}</small></a>`).join('')}</div></div>`;
+      h += `<p class="note">Games with a grey stub: he was inactive or recorded no stats, so he isn't rated for them.</p>`;
+    }
+  } else if (tab === 'log') {
+    h += `<div class="mtop">${seasonSel()}</div>`;
+    const labels = gl?.labels || [], keep = labels.slice(0, 7);
+    if (!ids.length) h += '<div class="card empty">No games this season.</div>';
+    else h += `<div class="card"><div class="hd">Game log <span class="sp"></span><small>${esc(seasonName)}</small></div><div class="tw"><table class="ptab"><thead><tr><th>Game</th><th>RTG</th>${keep.map((l, i) => `<th title="${esc(gl.displayNames?.[i] || '')}">${esc(l)}</th>`).join('')}</tr></thead><tbody>${ids.map(id => { const e = evm[id] || {}; const rr = rat(id); return `<tr><td><a href="#m/${lg}/${esc(id)}" style="display:flex;align-items:center;gap:6px">${e.gameResult ? `<span class="res ${esc(e.gameResult)}">${esc(e.gameResult)}</span>` : ''}${esc(e.atVs || '')} ${esc(e.opponent?.abbreviation || '')}</a></td><td>${rr != null ? badge(rr) : S.games[id] ? '<span class="rt na">–</span>' : '<span class="rt na">…</span>'}</td>${keep.map((_, i) => `<td>${esc(rowsBy[id][i])}</td>`).join('')}</tr>`; }).join('')}</tbody></table></div></div>`;
+    if (ids.length && !S.prog[key]?.finished) ratePlayerSeason(lg, r.id, ids, key, gen);
+  } else if (tab === 'career') {
+    const cats = car?.categories || [];
+    if (!cats.length) h += '<div class="card empty">No career stats.</div>';
+    else {
+      const ci = Math.min(+(S.seg.cc || 0), cats.length - 1); const c = cats[ci];
+      h += `<div class="chips">${cats.map((x, i) => `<button data-seg="cc:${i}" aria-pressed="${i === ci}">${esc(x.displayName)}</button>`).join('')}</div>`;
+      const teams = car.teams || {};
+      h += `<div class="card"><div class="tw"><table class="ptab"><thead><tr><th>Season</th>${c.labels.map((l, i) => `<th title="${esc(c.displayNames?.[i] || '')}">${esc(l)}</th>`).join('')}</tr></thead><tbody>${(c.statistics || []).slice().reverse().map(x => `<tr><td>${esc(x.season?.displayName || x.season?.year || '')} <small style="color:var(--mute)">${esc(teams[x.teamId]?.abbreviation || '')}</small></td>${x.stats.map(v => `<td>${esc(v)}</td>`).join('')}</tr>`).join('')}${c.totals ? `<tr class="tot"><td>Career</td>${c.totals.map(v => `<td>${esc(v)}</td>`).join('')}</tr>` : ''}</tbody></table></div></div>`;
+    }
   }
-  if (!st && !reg && !gp) h += '<div class="card empty">No stats this season.</div>';
   render(gen, h);
-  // compute ratings for recent games in the background, then refresh once
-  S._glDone = S._glDone || {};
-  if (!S._glDone[r.id] && S._glIds?.length) {
-    const todo = S._glIds.filter(id => !S.games[id]);
-    for (let i = 0; i < todo.length; i += 2) { await Promise.all(todo.slice(i, i + 2).map(id => soft(loadGame(lg, id)))); if (gen !== S.gen) return; }
-    S._glDone[r.id] = true;
-    if (gen === S.gen) route(true);
-  }
 }
 
+/* ───────── SEARCH ───────── */
+async function vSearch() {
+  const gen = S.gen;
+  const q = (S.sq || '').trim();
+  let h = pageHead('Search') + `<input class="search" id="gsearch" type="search" placeholder="Players and teams, NFL and college" value="${esc(S.sq || '')}" autocomplete="off" autofocus>`;
+  if (!q) {
+    if (S.recent.length) h += `<div class="card"><div class="hd">Recent</div>${S.recent.map(x => `<a class="pr" href="${esc(x.href)}"><span class="pi"><b>${esc(x.name)}</b><small>${esc(x.sub)}</small></span></a>`).join('')}</div>`;
+    else h += `<div class="card empty">Search any NFL or college player or team, current or past.</div>`;
+  } else if (q.length >= 2) {
+    const [d1, d2] = await Promise.all([soft(get(`https://site.web.api.espn.com/apis/search/v2?query=${encodeURIComponent(q)}&limit=25`, 6e4)), soft(get(`https://site.web.api.espn.com/apis/common/v3/search?query=${encodeURIComponent(q)}&limit=40&mode=prefix&type=player,team`, 6e4))]);
+    if (gen !== S.gen) return;
+    const out = new Map();
+    const lgOfUid = u => /~l:28~/.test(u) ? 'nfl' : /~l:23~/.test(u) ? 'cfb' : null;
+    (d1?.results || []).filter(r => r.type === 'player' || r.type === 'team').forEach(r => (r.contents || []).forEach(c => {
+      const lg = c.sport === 'football' ? (c.defaultLeagueSlug === 'nfl' ? 'nfl' : c.defaultLeagueSlug === 'college-football' ? 'cfb' : lgOfUid(c.uid || '')) : null; if (!lg) return;
+      const id = (c.uid || '').match(/~[at]:(\d+)/)?.[1]; if (!id) return;
+      out.set(r.type + id, { type: r.type, id, lg, name: c.displayName, sub: [lg === 'nfl' ? 'NFL' : 'College', c.subtitle].filter(Boolean).join(' · '), logo: r.type === 'team' ? (c.image?.default || '') : '' });
+    }));
+    (d2?.items || []).filter(i => i.sport === 'football' && (i.league === 'nfl' || i.league === 'college-football')).forEach(i => {
+      const lg = i.league === 'nfl' ? 'nfl' : 'cfb'; if (out.has(i.type + i.id)) return;
+      out.set(i.type + i.id, { type: i.type, id: i.id, lg, name: i.displayName, sub: [lg === 'nfl' ? 'NFL' : 'College', i.type === 'team' ? 'team' : i.teamRelationships?.[0]?.core?.displayName].filter(Boolean).join(' · '), logo: i.logos?.[0]?.href || '' });
+    });
+    const all = [...out.values()];
+    const teams = all.filter(i => i.type === 'team'), players = all.filter(i => i.type === 'player');
+    const href = i => `#${i.type === 'team' ? 't' : 'p'}/${i.lg}/${i.id}`;
+    const rowx = i => `<a class="pr" data-recent="${esc(JSON.stringify({ href: href(i), name: i.name, sub: i.sub }))}" href="${esc(href(i))}">${i.type === 'team' ? logo({ logo: i.logo, abbreviation: (i.name || '').slice(0, 3).toUpperCase() }) : jn((i.name || '').split(' ').map(w => w[0]).join('').slice(0, 2), 'var(--s3)')}<span class="pi"><b>${esc(i.name)}</b><small>${esc(i.sub)}</small></span></a>`;
+    h += teams.length ? `<div class="card"><div class="hd">Teams</div>${teams.map(rowx).join('')}</div>` : '';
+    h += players.length ? `<div class="card"><div class="hd">Players</div>${players.map(rowx).join('')}</div>` : '';
+    if (!teams.length && !players.length) h += '<div class="card empty">No football players or teams found.</div>';
+  }
+  const hadFocus = document.activeElement?.id === 'gsearch';
+  render(gen, h);
+  const i = $('#gsearch'); if (i && (hadFocus || !q)) { i.focus(); i.setSelectionRange(i.value.length, i.value.length); }
+}
 /* ───────── events ───────── */
 document.addEventListener('click', e => {
   const b = e.target.closest('button,[data-back]'); if (!b) return;
   if (b.dataset.back != null) { if (history.length > 1 && S.navd) history.back(); else location.hash = ''; return; }
   if (b.dataset.lg) { if (S.lg === b.dataset.lg) return; S.lg = b.dataset.lg; syncLg(); S._stripDone = false; route(); return; }
-  if (b.dataset.week) { const [type, week] = b.dataset.week.split('-'); const cur = S.sb[S.lg]; S.sel[S.lg] = { type, week, year: cur?.season?.year, cur: false }; if (cur && String(cur.season?.type) === type && String(cur.week?.number) === week) S.sel[S.lg].cur = true; b.parentNode.querySelectorAll('button').forEach(x => x.setAttribute('aria-pressed', x === b)); b.scrollIntoView({ inline: 'center', behavior: 'smooth', block: 'nearest' }); route(true); return; }
+  if (b.dataset.week) { const [type, week] = b.dataset.week.split('-'); const cur = S.sb[S.lg]; const year = cur?.season?.year; const cw = S.curWk[S.lg]; S.sel[S.lg] = { type, week, year, cur: !!cw && +year === +S.curYear[S.lg] && String(cw.type) === type && String(cw.week) === week }; b.parentNode.querySelectorAll('button').forEach(x => x.setAttribute('aria-pressed', x === b)); b.scrollIntoView({ inline: 'center', behavior: 'smooth', block: 'nearest' }); route(true); return; }
   if (b.dataset.tab) { setTab(b.dataset.tab); return; }
   if (b.dataset.seg) { const [k, v] = b.dataset.seg.split(':'); S.seg[k] = v; route(true); return; }
   if (b.dataset.fav) { const t = S._teams?.find(x => String(x.id) === b.dataset.fav); if (t) { toggleFav(S.lg, t); b.setAttribute('aria-pressed', isFav(S.lg, t.id)); route(true); } return; }
-  if (b.dataset.favteam) { const sch = S.cache[SITE + LP[S.r.lg] + '/teams/' + b.dataset.favteam + '/schedule']?.v; if (sch?.team) { toggleFav(S.r.lg, sch.team); route(true); } return; }
+  if (b.dataset.favteam) { const k = Object.keys(S.cache).find(u => u.startsWith(SITE + LP[S.r.lg] + '/teams/' + b.dataset.favteam + '/schedule') && S.cache[u].v); const sch = k && S.cache[k].v; if (sch?.team) { toggleFav(S.r.lg, sch.team); route(true); } return; }
+  if (b.dataset.share != null) { const u = location.href; (navigator.clipboard?.writeText(u) || Promise.reject()).then(() => toast('Link copied'), () => toast(u)); return; }
 });
-document.addEventListener('input', e => { if (e.target.id === 'tsearch') { S.q = e.target.value; clearTimeout(S._qh); S._qh = setTimeout(() => route(true), 150); } });
+document.addEventListener('click', e => { const a = e.target.closest('a[data-recent]'); if (!a) return; try { const x = JSON.parse(a.dataset.recent); S.recent = [x, ...S.recent.filter(y => y.href !== x.href)].slice(0, 8); store.set('recent', S.recent); } catch (er) {} });
+document.addEventListener('change', e => {
+  const s = e.target.closest('select[data-season]'); if (!s) return;
+  const v = +s.value, k = s.dataset.season, lg = S.r?.lg || S.lg;
+  if (k === 'matches') { S.sel[S.lg] = v === +S.curYear[S.lg] ? null : { year: v, type: 2, week: 1, cur: false }; }
+  else if (k === 'stand') S.yr['stand' + S.lg] = v;
+  else if (k === 'lead') S.yr['lead' + S.lg] = v;
+  else if (k === 'team') S.yr['team' + lg] = v;
+  else if (k.startsWith('pl:')) S.yr['pl' + k.slice(3)] = v;
+  route(true);
+});
+document.addEventListener('input', e => {
+  if (e.target.id === 'tsearch') { S.q = e.target.value; clearTimeout(S._qh); S._qh = setTimeout(() => route(true), 150); }
+  if (e.target.id === 'gsearch') { S.sq = e.target.value; clearTimeout(S._qh); S._qh = setTimeout(() => route(true), 250); }
+});
 addEventListener('hashchange', () => { S.navd = true; route(); });
 document.addEventListener('visibilitychange', () => { if (!document.hidden) { route(true); checkVersion(); } });
 dark.addEventListener?.('change', () => route(true));
